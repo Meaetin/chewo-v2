@@ -1,0 +1,487 @@
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  nativeTheme,
+  protocol,
+  session,
+} from "electron";
+import path from "node:path";
+import { mkdir, readFile } from "node:fs/promises";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import type { CheckoutSelection, WorkflowCheck, WorkflowRequest } from "../src/shared/contracts";
+import { CodexProvider } from "./codex";
+import { ConversationService } from "./conversations";
+import { listProjectFiles, readProjectFile } from "./project-files";
+import { StateStore } from "./storage";
+import { TerminalManager } from "./terminals";
+import { runTerminalSmoke } from "./terminal-smoke";
+import { WorkspaceService } from "./workspace";
+import { WorktreeService } from "./worktrees";
+import { WorkflowService } from "./workflows";
+import { openPreview, previewScheme } from "./workflow-preview";
+
+const appScheme = "workstation-app";
+const appOrigin = `${appScheme}://local`;
+const appURL = `${appOrigin}/index.html`;
+const appAssets = new Map([
+  ["/index.html", "text/html; charset=utf-8"],
+  ["/renderer.js", "text/javascript; charset=utf-8"],
+  ["/renderer.css", "text/css; charset=utf-8"],
+]);
+
+let mainWindow: BrowserWindow | null = null;
+let terminalManager: TerminalManager;
+let conversations: ConversationService;
+let workflows: WorkflowService;
+let closing = false;
+const smoke = process.argv.includes("--smoke");
+const terminalSmoke = process.argv.includes("--smoke-terminal");
+const dev = !app.isPackaged && process.argv.includes("--workstation-dev");
+if (dev) {
+  let quitRequested = false;
+  const quit = () => {
+    if (quitRequested) return;
+    quitRequested = true;
+    app.quit();
+  };
+  process.on("SIGINT", quit);
+  process.on("SIGTERM", quit);
+}
+if (smoke) {
+  const directory = mkdtempSync(
+    path.join(tmpdir(), "workstation-renderer-smoke-"),
+  );
+  app.setPath("userData", directory);
+  app.once("quit", () => rmSync(directory, { recursive: true, force: true }));
+}
+const canLaunch = smoke || terminalSmoke || app.requestSingleInstanceLock();
+if (!canLaunch) app.quit();
+protocol.registerSchemesAsPrivileged([appScheme, previewScheme].map((scheme) => ({
+  scheme,
+  privileges: { standard: true, secure: true, supportFetchAPI: true },
+})));
+app.on("second-instance", () => {
+  if (mainWindow?.isMinimized()) mainWindow.restore();
+  mainWindow?.focus();
+});
+
+function createWindow() {
+  const window = new BrowserWindow({
+    width: process.argv.includes("--narrow") ? 860 : 1440,
+    height: process.argv.includes("--narrow") ? 620 : 900,
+    minWidth: 860,
+    minHeight: 620,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#090c10" : "#ffffff",
+    titleBarStyle: "hidden",
+    trafficLightPosition: { x: 12, y: 17 },
+    webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
+      sandbox: true,
+      contextIsolation: true,
+      nodeIntegration: false,
+      webSecurity: true,
+      devTools: !app.isPackaged,
+    },
+  });
+  window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  window.webContents.on("will-frame-navigate", (event) => event.preventDefault());
+  window.webContents.on("will-attach-webview", (event) => event.preventDefault());
+  window.webContents.on("did-fail-load", (_event, code, description) => {
+    if (smoke) {
+      process.stderr.write(`Renderer load failed (${code}): ${description}\n`);
+      app.exit(1);
+    }
+  });
+  void window.loadURL(appURL);
+  mainWindow = window;
+}
+
+app.whenReady().then(async () => {
+  if (!canLaunch) return;
+  if (terminalSmoke) {
+    await runTerminalSmoke();
+    app.exit(0);
+    return;
+  }
+  const store = new StateStore(
+    path.join(app.getPath("userData"), "workspace-state.json"),
+  );
+  await store.load();
+  const workspace = new WorkspaceService(store);
+  await workspace.refreshProjectGit(store.snapshot().activeProjectId).catch(() => {});
+  const providerRoot = path.join(app.getPath("userData"), "provider");
+  await mkdir(providerRoot, { recursive: true, mode: 0o700 });
+  const provider = new CodexProvider(providerRoot);
+  const notify = (
+    data: import("../src/shared/contracts").ConversationUpdate,
+  ) => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("provider:update", data);
+    }
+  };
+  const worktrees = new WorktreeService(
+    store,
+    path.join(app.getPath("userData"), "worktrees"),
+  );
+  const roles = [
+    "orchestrator",
+    "product-ux",
+    "web",
+    "reviewer",
+    "backend",
+  ] as const;
+  const instructions = Object.fromEntries(
+    await Promise.all(roles.map(async (role) => [
+      role,
+      await readFile(path.join(__dirname, "roles", `${role}.md`), "utf8"),
+    ])),
+  ) as Record<typeof roles[number], string>;
+  workflows = new WorkflowService(
+    store,
+    worktrees,
+    provider,
+    instructions,
+    notify,
+  );
+  conversations = new ConversationService(store, provider, notify, workflows);
+  const previews = new Map<string, { revision: string; verify: () => Promise<void> }>();
+  function terminalIsVisible(id: string): boolean {
+    const state = store.snapshot();
+    const record = state.terminals.find((item) => item.id === id);
+    return !!record && record.projectId === state.activeProjectId &&
+      (record.sessionId === null || record.sessionId === state.activeSessionId);
+  }
+  terminalManager = new TerminalManager(
+    store,
+    (data) => {
+      if (terminalIsVisible(data.id)) {
+        mainWindow?.webContents.send("terminal:data", data);
+      }
+    },
+    (data) => {
+      if (terminalIsVisible(data.id)) {
+        mainWindow?.webContents.send("terminal:exit", data);
+      }
+    },
+    (data) => mainWindow?.webContents.send("terminal:error", data),
+  );
+  function isMainRenderer(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent) {
+    return event.sender === mainWindow?.webContents &&
+      event.senderFrame === event.sender.mainFrame &&
+      event.senderFrame?.url === appURL;
+  }
+  function fromWindow(event: Electron.IpcMainInvokeEvent): void {
+    if (!isMainRenderer(event)) {
+      throw new Error("Unknown renderer.");
+    }
+  }
+  function projectPath(projectId: string): string {
+    if (typeof projectId !== "string") throw new Error("Invalid project ID.");
+    const state = store.snapshot();
+    if (state.activeProjectId !== projectId) {
+      throw new Error("Project is not active.");
+    }
+    const project = state.projects.find((item) => item.id === projectId);
+    if (!project) throw new Error("Project not found.");
+    return project.path;
+  }
+  ipcMain.handle("workspace:get-state", (event) => {
+    fromWindow(event);
+    return workspace.snapshot();
+  });
+  ipcMain.handle(
+    "workflow:start",
+    (event, id: string, request: WorkflowRequest) => {
+      fromWindow(event);
+      return workflows.start(id, request);
+    },
+  );
+  ipcMain.handle("workflow:approve", (event, id: string, revision: string, checkout?: CheckoutSelection) => {
+    fromWindow(event);
+    if (typeof revision !== "string") {
+      throw new Error("Review the current plan before approving it.");
+    }
+    return workflows.approve(id, revision, checkout);
+  });
+  ipcMain.handle("workflow:decline", (event, id: string) => {
+    fromWindow(event);
+    return workflows.decline(id);
+  });
+  ipcMain.handle("workflow:stop", (event, id: string) => {
+    fromWindow(event);
+    return workflows.stop(id);
+  });
+  ipcMain.handle(
+    "workflow:revise-contract",
+    (event, id: string, contract: string) => {
+      fromWindow(event);
+      return workflows.reviseContract(id, contract);
+    },
+  );
+  ipcMain.handle("workflow:request-check", (event, id: string) => {
+    fromWindow(event);
+    return workflows.requestCheck(id);
+  });
+  ipcMain.handle(
+    "workflow:answer",
+    (event, id: string, question: string, text: string) => {
+      fromWindow(event);
+      return workflows.answer(id, question, text);
+    },
+  );
+  ipcMain.handle(
+    "workflow:check",
+    (event, id: string, approval: string, approved: boolean) => {
+      fromWindow(event);
+      return workflows.decideCheck(id, approval, approved);
+    },
+  );
+  ipcMain.handle("workflow:fix", (event, id: string) => {
+    fromWindow(event);
+    return workflows.fix(id);
+  });
+  ipcMain.handle(
+    "workflow:waive",
+    (event, id: string, kind: WorkflowCheck["kind"], reason: string) => {
+      fromWindow(event);
+      return workflows.waive(id, kind, reason);
+    },
+  );
+  ipcMain.handle("workflow:preview", async (event, id: string) => {
+    fromWindow(event);
+    const preview = await workflows.preview(id);
+    const verify = await openPreview(preview.root, preview.file, preview.commit, mainWindow!, preview.direct);
+    previews.set(id, { revision: preview.commit, verify });
+  });
+  ipcMain.handle(
+    "workflow:browser",
+    async (event, id: string, passed: boolean, evidence: string) => {
+      fromWindow(event);
+      if (passed) {
+        const opened = previews.get(id);
+        if (!opened || opened.revision !== (await workflows.preview(id)).commit) {
+          throw new Error("Open and test this revision in the preview before recording a pass.");
+        }
+        await opened.verify();
+      }
+      return workflows.recordBrowser(id, passed, evidence);
+    },
+  );
+  ipcMain.handle("workflow:diff", (event, id: string) => {
+    fromWindow(event);
+    return workflows.diff(id);
+  });
+  ipcMain.handle("provider:send", (event, id: string, text: string) => {
+    fromWindow(event);
+    return conversations.send(id, text);
+  });
+  ipcMain.handle("provider:retry", (event, id: string) => {
+    fromWindow(event);
+    return conversations.retry(id);
+  });
+  ipcMain.handle("provider:cancel", (event, id: string) => {
+    fromWindow(event);
+    return conversations.cancel(id);
+  });
+  ipcMain.handle(
+    "provider:answer",
+    (event, id: string, questionId: string, text: string) => {
+      fromWindow(event);
+      return conversations.answer(id, questionId, text);
+    },
+  );
+  ipcMain.handle("workspace:choose-project", async (event) => {
+    fromWindow(event);
+    const window = mainWindow!;
+    const result = await dialog.showOpenDialog(window, {
+      title: "Choose a project folder",
+      buttonLabel: "Add Project",
+      properties: ["openDirectory"],
+    });
+    if (result.canceled || !result.filePaths[0] || window.isDestroyed()) return null;
+    return workspace.addProjectFromPath(result.filePaths[0]);
+  });
+  ipcMain.handle("workspace:select-project", (event, projectId: string | null) => {
+    fromWindow(event);
+    return workspace.selectProject(projectId);
+  });
+  ipcMain.handle("workspace:create-session", (event, projectId: string | null) => {
+    fromWindow(event);
+    return workspace.createSession(projectId);
+  });
+  ipcMain.handle("workspace:configure-new-chat", (event, id: string, projectId: string | null, mode: "auto" | "ask") => {
+    fromWindow(event);
+    return workspace.configureNewChat(id, projectId, mode);
+  });
+  ipcMain.handle("workspace:select-session", (event, sessionId: string) => {
+    fromWindow(event);
+    return workspace.selectSession(sessionId);
+  });
+  ipcMain.handle(
+    "workspace:add-user-message",
+    (event, sessionId: string, text: string) => {
+      fromWindow(event);
+      return workspace.addUserMessage(sessionId, text);
+    },
+  );
+  ipcMain.handle(
+    "workspace:update-layout",
+    (event, rightOpen: boolean, rightWidth: number) => {
+      fromWindow(event);
+      return workspace.updateLayout(rightOpen, rightWidth);
+    },
+  );
+  ipcMain.handle("files:list", (event, projectId: string) => {
+    fromWindow(event);
+    const root = projectPath(projectId);
+    const state = store.snapshot();
+    return listProjectFiles(
+      state.sessions.find((chat) => chat.id === state.activeSessionId)
+        ?.worktreePath ?? root,
+    );
+  });
+  ipcMain.handle(
+    "files:read",
+    (event, projectId: string, relativePath: string) => {
+      fromWindow(event);
+      const root = projectPath(projectId);
+      const state = store.snapshot();
+      return readProjectFile(
+        state.sessions.find((chat) => chat.id === state.activeSessionId)
+          ?.worktreePath ?? root,
+        relativePath,
+      );
+    },
+  );
+  ipcMain.handle("checkout:preview", (event, id: string) => {
+    fromWindow(event);
+    return worktrees.preview(id);
+  });
+  ipcMain.handle(
+    "checkout:start",
+    (
+      event,
+      id: string,
+      previewId: string,
+      choice: "commit" | "snapshot" | "cancel",
+      files: string[],
+    ) => {
+      fromWindow(event);
+      return worktrees.start(id, previewId, choice, files);
+    },
+  );
+  ipcMain.handle(
+    "terminal:create",
+    (
+      event,
+      projectId: string,
+      sessionId: string | null,
+      placement: "sidebar" | "main",
+    ) => {
+      fromWindow(event);
+      return terminalManager.create(projectId, sessionId, placement);
+    },
+  );
+  ipcMain.handle(
+    "terminal:list",
+    (event, projectId: string, sessionId: string | null) => {
+      fromWindow(event);
+      projectPath(projectId);
+      if (store.snapshot().activeSessionId !== sessionId) {
+        throw new Error("Chat is not active.");
+      }
+      return terminalManager.list(projectId, sessionId);
+    },
+  );
+  ipcMain.handle("terminal:write", (event, id: string, data: string) => {
+    fromWindow(event);
+    terminalManager.write(id, data);
+  });
+  ipcMain.handle(
+    "terminal:resize",
+    (event, id: string, cols: number, rows: number) => {
+      fromWindow(event);
+      terminalManager.resize(id, cols, rows);
+    },
+  );
+  ipcMain.handle(
+    "terminal:move",
+    (event, id: string, placement: "sidebar" | "main") => {
+      fromWindow(event);
+      return terminalManager.move(id, placement);
+    },
+  );
+  ipcMain.handle("terminal:close", (event, id: string) => {
+    fromWindow(event);
+    return terminalManager.close(id);
+  });
+  if (smoke) {
+    process.stdout.write("Electron ready.\n");
+    setTimeout(() => {
+      process.stderr.write("Renderer did not mount within 10 seconds.\n");
+      app.exit(1);
+    }, 10_000).unref();
+  }
+  session.defaultSession.setPermissionRequestHandler((
+    _webContents,
+    _permission,
+    callback,
+  ) => callback(false));
+  session.defaultSession.setPermissionCheckHandler(() => false);
+  session.defaultSession.on("will-download", (event) => event.preventDefault());
+  session.defaultSession.webRequest.onBeforeRequest((details, respond) => {
+    respond({ cancel: !details.url.startsWith(`${appOrigin}/`) });
+  });
+  protocol.handle(appScheme, async (request) => {
+    const url = new URL(request.url);
+    const contentType = appAssets.get(url.pathname);
+    if (request.method !== "GET" || url.host !== "local" || !contentType) {
+      return new Response(null, { status: 404 });
+    }
+    const asset = await readFile(path.join(__dirname, path.basename(url.pathname)));
+    return new Response(new Uint8Array(asset), {
+      headers: { "Content-Type": contentType, "X-Content-Type-Options": "nosniff" },
+    });
+  });
+  ipcMain.on("renderer:ready", (event) => {
+    if (!isMainRenderer(event)) return;
+    if (smoke) {
+      process.stdout.write("Renderer mounted.\n");
+      app.quit();
+    }
+  });
+  ipcMain.handle("app:info", (event) => {
+    fromWindow(event);
+    return { version: app.getVersion(), platform: process.platform };
+  });
+  createWindow();
+  app.on("activate", () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+  });
+}).catch((error) => {
+  dialog.showErrorBox("Agent Workstation could not start", String(error));
+  app.exit(1);
+});
+
+app.on("before-quit", (event) => {
+  if (closing || !terminalManager) return;
+  event.preventDefault();
+  closing = true;
+  void Promise.all([
+    terminalManager.shutdown(),
+    conversations.shutdown(),
+    workflows.shutdown(),
+  ]).then(
+    () => app.quit(),
+  ).catch((error) => {
+    closing = false;
+    dialog.showErrorBox("Terminal history could not be saved", String(error));
+  });
+});
+
+app.on("window-all-closed", () => {
+  if (process.platform !== "darwin") app.quit();
+});

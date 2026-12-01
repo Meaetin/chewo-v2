@@ -1,0 +1,237 @@
+.sidebar-header-actions { display: flex; align-items: center; gap: 6px; }
+.theme-toggle { width: 25px; height: 25px; display: grid; place-items: center; border: 1px solid #ccded4; border-radius: 6px; background: #f7faf8; color: #477765; font-size: 15px; line-height: 1; }
+.theme-toggle:hover { background: #deefe4; }
+.theme-palette { display: flex; align-items: center; gap: 5px; min-width: 0; flex: 1; }
+.theme-palette-label { margin-right: 5px; color: #5f7579; font-size: 10px; font-weight: 700; }
+.palette-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 29px; padding: 5px 9px; border: 1px solid #bacdc6; border-radius: 6px; background: #f5faf7; color: #385c59; font-size: 10px; font-weight: 700; white-space: nowrap; }
+.palette-button:hover { background: #e7f3ea; }
+.palette-button[aria-pressed="true"] { border-color: #477765; background: #dcebe4; color: #214a3c; }
+.palette-swatch { width: 11px; height: 11px; flex: none; border: 1px solid #0003; border-radius: 50%; background: var(--palette-swatch); }
+.palette-button[data-palette="blue"] { --palette-swatch: #8bb9ff; }
+.palette-button[data-palette="violet"] { --palette-swatch: #bea9ff; }
+.palette-button[data-palette="cyan"] { --palette-swatch: #78dde6; }
+.palette-button[data-palette="amber"] { --palette-swatch: #f4c172; }
+.palette-button[data-palette="light"] { --palette-swatch: #ffffff; }
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  scrollbar-color: #64788e transparent;
+  --aw-page: #050608;
+  --aw-main: #090c10;
+  --aw-sidebar: #12171d;
+  --aw-rail: #10151b;
+  --aw-raised: #1a222b;
+  --aw-hover: #25303b;
+  --aw-border: #35414e;
+  --aw-text: #f5f7fa;
+  --aw-muted: #c8d1da;
+  --aw-subtle: #9dabb9;
+  --aw-accent: #8bb9ff;
+  --aw-accent-bg: #18304e;
+  --aw-accent-border: #456b9c;
+  --aw-accent-hover: #24476f;
+  --aw-project-icon: #4677b3;
+  --aw-current-stage: #3d70b8;
+  --aw-success: #83d7a6;
+  --aw-success-bg: #1b3929;
+  --aw-warning: #f4c172;
+  --aw-danger: #f1a09d;
+  --aw-terminal: #06090d;
+  --aw-terminal-bar: #0d1319;
+  --aw-added-bg: #183122;
+  --aw-removed-bg: #3b2329;
+  --ws-background: var(--aw-main);
+  --ws-foreground: var(--aw-text);
+  --ws-card: var(--aw-raised);
+  --ws-card-foreground: var(--aw-text);
+  --ws-muted: var(--aw-hover);
+  --ws-muted-foreground: var(--aw-muted);
+  --ws-accent: var(--aw-accent-bg);
+  --ws-accent-foreground: var(--aw-text);
+  --ws-border: var(--aw-border);
+  --ws-ring: var(--aw-accent);
+  --ws-success: var(--aw-success);
+  --ws-warning: var(--aw-warning);
+  --ws-destructive: var(--aw-danger);
+  --ws-primary: var(--aw-accent);
+  --ws-primary-foreground: #081320;
+  --ws-secondary: var(--aw-hover);
+  --ws-secondary-foreground: var(--aw-text);
+  --ws-popover: var(--aw-raised);
+  --ws-popover-foreground: var(--aw-text);
+  --ws-input: var(--aw-border);
+  --ws-signal: var(--aw-accent);
+  --ws-signal-foreground: #081320;
+  --cl-highlight: rgb(255 255 255 / 0.1);
+  --cl-shade: rgb(0 0 0 / 0.5);
+  --cl-mark: #3e4650;
+}
+
+:root[data-theme="dark"][data-palette="violet"] {
+  --aw-accent: #bea9ff;
+  --aw-accent-bg: #312649;
+  --aw-accent-border: #7566a4;
+  --aw-accent-hover: #463666;
+  --aw-project-icon: #7963bf;
+  --aw-current-stage: #7256ad;
+}
+
+:root[data-theme="dark"][data-palette="cyan"] {
+  --aw-accent: #78dde6;
+  --aw-accent-bg: #123840;
+  --aw-accent-border: #3d8792;
+  --aw-accent-hover: #1c4b55;
+  --aw-project-icon: #267b8a;
+  --aw-current-stage: #236e7c;
+}
+
+:root[data-theme="dark"][data-palette="amber"] {
+  --aw-accent: #f4c172;
+  --aw-accent-bg: #3d2d1b;
+  --aw-accent-border: #9b713f;
+  --aw-accent-hover: #594123;
+  --aw-project-icon: #91652e;
+  --aw-current-stage: #89602e;
+}
+
+:root[data-theme="dark"] body { color: var(--aw-text); background: var(--aw-page); }
+:root[data-theme="dark"] .theme-palette-label { color: var(--aw-subtle); }
+:root[data-theme="dark"] .palette-button { background: var(--aw-raised); border-color: var(--aw-border); color: var(--aw-muted); }
+:root[data-theme="dark"] .palette-button:hover { background: var(--aw-hover); }
+:root[data-theme="dark"] .palette-button[aria-pressed="true"] { background: var(--aw-accent-bg); border-color: var(--aw-accent-border); color: var(--aw-accent); }
+:root[data-theme="dark"] :is(button, input, textarea):focus-visible { outline-color: var(--aw-accent); }
+:root[data-theme="dark"] .review-bar { color: var(--aw-muted); }
+:root[data-theme="dark"] .review-title strong { color: var(--aw-text); }
+:root[data-theme="dark"] .review-title span { color: var(--aw-subtle); }
+:root[data-theme="dark"] .review-bar a { color: var(--aw-accent); }
+:root[data-theme="dark"] .review-toggle { background: var(--aw-raised); border-color: var(--aw-border); color: var(--aw-accent); }
+:root[data-theme="dark"] .review-toggle:hover { background: var(--aw-hover); }
+:root[data-theme="dark"] .workstation { background: var(--aw-main); border-color: var(--aw-border); box-shadow: 0 22px 60px #0005, 0 1px 3px #0004; }
+
+:root[data-theme="dark"] .app-rail { background: #080b0f; border-color: var(--aw-border); }
+:root[data-theme="dark"] .app-rail-item { color: var(--aw-muted); }
+:root[data-theme="dark"] .app-rail-item:is(:hover, .active) { background: var(--aw-accent-bg); color: var(--aw-accent); }
+:root[data-theme="dark"] .app-rail-rule { background: var(--aw-border); }
+:root[data-theme="dark"] .sidebar { background: var(--aw-sidebar); border-color: var(--aw-border); }
+:root[data-theme="dark"] :is(.sidebar-header, .sidebar-foot) { border-color: var(--aw-border); }
+:root[data-theme="dark"] .sidebar-app-button { color: var(--aw-text); }
+:root[data-theme="dark"] .sidebar-app-button span { color: var(--aw-subtle); }
+:root[data-theme="dark"] :is(.sidebar-search, .sidebar-section-head button) { color: var(--aw-muted); }
+:root[data-theme="dark"] .sidebar-new-chat { color: var(--aw-text); }
+:root[data-theme="dark"] .sidebar-new-chat:hover { background: var(--aw-hover); }
+:root[data-theme="dark"] .sidebar-section-head { color: var(--aw-muted); }
+:root[data-theme="dark"] :is(.project-row, .session-row) { color: var(--aw-muted); }
+:root[data-theme="dark"] :is(.project-row, .session-row):hover { background: var(--aw-hover); }
+:root[data-theme="dark"] :is(.project-row.active, .session-row.selected) { background: var(--aw-accent-bg); color: var(--aw-text); }
+:root[data-theme="dark"] .project-icon { background: var(--aw-project-icon); }
+:root[data-theme="dark"] .project-icon.other { background: #596a7b; }
+:root[data-theme="dark"] :is(.row-count, .session-row small, .sidebar-foot) { color: var(--aw-subtle); }
+:root[data-theme="dark"] .session-dot { border-color: var(--aw-muted); }
+:root[data-theme="dark"] .session-dot.active { background: var(--aw-accent); border-color: var(--aw-accent); }
+:root[data-theme="dark"] .foot-status { color: var(--aw-accent); }
+:root[data-theme="dark"] .theme-toggle { background: var(--aw-raised); border-color: var(--aw-border); color: var(--aw-accent); }
+:root[data-theme="dark"] .theme-toggle:hover { background: var(--aw-hover); }
+
+:root[data-theme="dark"] .chat-pane { background: var(--aw-main); }
+:root[data-theme="dark"] :is(.chat-header, .agent-view-header, .file-view-header) { background: var(--aw-main); border-color: var(--aw-border); }
+:root[data-theme="dark"] .chat-provider { color: var(--aw-accent); background: var(--aw-accent-bg); border-color: var(--aw-accent-border); }
+:root[data-theme="dark"] .chat-title-divider { color: var(--aw-subtle); }
+:root[data-theme="dark"] .chat-branch { color: var(--aw-muted); }
+:root[data-theme="dark"] :is(.rail-toggle, .new-terminal-button) { background: var(--aw-raised); border-color: var(--aw-border); color: var(--aw-accent); }
+:root[data-theme="dark"] :is(.rail-toggle, .new-terminal-button):hover { background: var(--aw-hover); }
+:root[data-theme="dark"] .running-terminals-button { background: var(--aw-accent-bg); border-color: var(--aw-accent-border); color: var(--aw-accent); }
+:root[data-theme="dark"] .running-terminals-button:hover { background: var(--aw-accent-hover); }
+:root[data-theme="dark"] .day-marker { color: var(--aw-subtle); }
+:root[data-theme="dark"] .message-text { background: var(--aw-accent-bg); color: var(--aw-text); }
+:root[data-theme="dark"] :is(.chat-message.mine time, .speaker-line time) { color: var(--aw-subtle); }
+:root[data-theme="dark"] .speaker-line strong { color: var(--aw-text); }
+:root[data-theme="dark"] .chat-message.theirs p { color: var(--aw-muted); }
+:root[data-theme="dark"] .compact-event { background: var(--aw-sidebar); border-color: var(--aw-accent-border); color: var(--aw-muted); }
+:root[data-theme="dark"] .compact-event.contract { background: var(--aw-raised); border-color: var(--aw-accent-border); }
+:root[data-theme="dark"] .compact-event strong { color: var(--aw-accent); }
+:root[data-theme="dark"] .compact-event button { color: var(--aw-accent); }
+:root[data-theme="dark"] .compact-event code { color: var(--aw-accent); background: var(--aw-accent-bg); }
+:root[data-theme="dark"] .event-glyph { background: var(--aw-accent-bg); color: var(--aw-accent); }
+:root[data-theme="dark"] .in-progress { color: var(--aw-accent); }
+:root[data-theme="dark"] .component-composer { background: var(--aw-main); }
+:root[data-theme="dark"] .back-button { color: var(--aw-accent); }
+:root[data-theme="dark"] .agent-view-divider { background: var(--aw-border); }
+:root[data-theme="dark"] .agent-view-state { color: var(--aw-accent); }
+:root[data-theme="dark"] .agent-task-strip { background: var(--aw-sidebar); border-color: var(--aw-border); }
+:root[data-theme="dark"] .agent-task-strip span { color: var(--aw-subtle); }
+:root[data-theme="dark"] .agent-task-strip strong { color: var(--aw-text); }
+:root[data-theme="dark"] :is(.agent-task-strip code, .agent-task-strip button) { color: var(--aw-accent); }
+
+:root[data-theme="dark"] .file-heading strong { color: var(--aw-text); }
+:root[data-theme="dark"] .file-heading span { color: var(--aw-subtle); }
+:root[data-theme="dark"] .file-change-count { color: var(--aw-accent); }
+:root[data-theme="dark"] .file-subbar { background: var(--aw-sidebar); border-color: var(--aw-border); }
+:root[data-theme="dark"] .file-subbar > span { color: var(--aw-muted); }
+:root[data-theme="dark"] .file-mode { color: var(--aw-muted); }
+:root[data-theme="dark"] .file-mode.active { background: var(--aw-accent-bg); color: var(--aw-accent); }
+:root[data-theme="dark"] .file-content { background: var(--aw-main); }
+:root[data-theme="dark"] .code-row.added { background: var(--aw-added-bg); }
+:root[data-theme="dark"] .code-row.removed { background: var(--aw-removed-bg); }
+:root[data-theme="dark"] .code-number { color: var(--aw-subtle); border-color: var(--aw-border); }
+:root[data-theme="dark"] .code-text { color: var(--aw-text); }
+:root[data-theme="dark"] .code-row.added .code-text { color: var(--aw-success); }
+:root[data-theme="dark"] .code-row.removed .code-text { color: var(--aw-danger); }
+:root[data-theme="dark"] .file-footer { background: var(--aw-main); border-color: var(--aw-border); }
+:root[data-theme="dark"] .file-footer span { color: var(--aw-subtle); }
+:root[data-theme="dark"] .file-footer button { background: var(--aw-accent-bg); border-color: var(--aw-accent-border); color: var(--aw-accent); }
+
+:root[data-theme="dark"] :is(.main-terminal-bar, .terminal-chat-button) { background: var(--aw-sidebar); border-color: var(--aw-border); }
+:root[data-theme="dark"] .terminal-chat-button { color: var(--aw-accent); }
+:root[data-theme="dark"] .terminal-chat-button:hover { background: var(--aw-hover); }
+:root[data-theme="dark"] .main-terminal-tab { color: var(--aw-muted); }
+:root[data-theme="dark"] .main-terminal-tab[aria-selected="true"] { color: var(--aw-accent); border-color: var(--aw-accent); }
+:root[data-theme="dark"] .main-terminal-tab:hover { color: var(--aw-accent); }
+:root[data-theme="dark"] .terminal-move-button { background: var(--aw-accent-bg); border-color: var(--aw-accent-border); color: var(--aw-accent); }
+:root[data-theme="dark"] .terminal-body { background: var(--aw-terminal); color: var(--aw-text); }
+:root[data-theme="dark"] .terminal-composer { background: var(--aw-terminal-bar); }
+
+:root[data-theme="dark"] .workspace-rail { background: var(--aw-rail); border-color: var(--aw-border); }
+:root[data-theme="dark"] :is(.rail-section, .side-terminals) { border-color: var(--aw-border); }
+:root[data-theme="dark"] .rail-resizer:hover::after,
+:root[data-theme="dark"] .rail-resizer:focus-visible::after,
+:root[data-theme="dark"] .workspace-rail.resizing .rail-resizer::after { background: var(--aw-accent); }
+:root[data-theme="dark"] .side-terminal-card { background: var(--aw-terminal); border-color: var(--aw-border); box-shadow: 0 2px 8px #0004; }
+:root[data-theme="dark"] :is(.side-terminal-body, .side-terminal-composer) { border-color: var(--aw-border); }
+:root[data-theme="dark"] .side-terminal-composer { background: var(--aw-terminal-bar); }
+:root[data-theme="dark"] .task-item { color: var(--aw-muted); }
+:root[data-theme="dark"] .task-item.active { color: var(--aw-accent); }
+:root[data-theme="dark"] .task-item.active .task-mark { color: var(--aw-accent); }
+:root[data-theme="dark"] .task-item.done { color: var(--aw-subtle); }
+:root[data-theme="dark"] .task-item.done .task-mark { color: var(--aw-success); }
+:root[data-theme="dark"] .section-heading h2 { color: var(--aw-text); }
+:root[data-theme="dark"] .section-heading > span { color: var(--aw-subtle); }
+:root[data-theme="dark"] :is(.change-total b, .change-delta b) { color: var(--aw-success); }
+:root[data-theme="dark"] :is(.change-total i, .change-delta i) { color: var(--aw-danger); }
+:root[data-theme="dark"] .timeline-track::after { background: var(--aw-border); }
+:root[data-theme="dark"] .timeline-node { background: var(--aw-raised); border-color: var(--aw-border); color: var(--aw-muted); }
+:root[data-theme="dark"] .timeline-row.finished .timeline-node { background: var(--aw-success-bg); border-color: #427d58; color: var(--aw-success); }
+:root[data-theme="dark"] .timeline-row.current .timeline-node { background: var(--aw-current-stage); border-color: var(--aw-current-stage); color: #fff; }
+:root[data-theme="dark"] .timeline-body > strong { color: var(--aw-muted); }
+:root[data-theme="dark"] .timeline-row.current .timeline-body > strong { color: var(--aw-accent); }
+:root[data-theme="dark"] .timeline-row.future .timeline-body > strong { color: var(--aw-subtle); }
+:root[data-theme="dark"] .agent-chip { background: var(--aw-raised); border-color: var(--aw-border); color: var(--aw-muted); }
+:root[data-theme="dark"] .agent-chip:hover { background: var(--aw-hover); }
+:root[data-theme="dark"] .agent-chip.live { background: var(--aw-accent-bg); border-color: var(--aw-accent-border); color: var(--aw-accent); }
+:root[data-theme="dark"] :is(.change-file:hover, .change-file.selected, .tree-file:hover, .tree-file.selected, .tree-folder:hover) { background: var(--aw-hover); }
+:root[data-theme="dark"] .change-file-name { color: var(--aw-text); }
+:root[data-theme="dark"] .change-file-name small { color: var(--aw-subtle); }
+:root[data-theme="dark"] .text-action { color: var(--aw-accent); }
+:root[data-theme="dark"] :is(.tree-folder, .tree-file) { color: var(--aw-muted); }
+:root[data-theme="dark"] :is(.tree-caret, .folder-symbol, .file-symbol) { color: var(--aw-subtle); }
+:root[data-theme="dark"] .changed-indicator { background: var(--aw-accent); }
+
+:root[data-theme="dark"] #file-tree-component { color: var(--aw-muted); }
+:root[data-theme="dark"] #file-tree-component [data-slot="file-tree"] { background: transparent; border-color: var(--aw-border); }
+:root[data-theme="dark"] #file-tree-component button { color: var(--aw-muted); }
+:root[data-theme="dark"] #file-tree-component button:hover { background: var(--aw-hover); }
+:root[data-theme="dark"] #file-tree-component [aria-selected="true"] button { background: var(--aw-accent-bg); color: var(--aw-text); }
+:root[data-theme="dark"] #file-tree-component .text-muted-foreground { color: var(--aw-subtle); }
+:root[data-theme="dark"] #file-tree-component .text-warning { color: var(--aw-warning); }
+:root[data-theme="dark"] #file-tree-component .text-success { color: var(--aw-success); }
+:root[data-theme="dark"] #file-tree-component .text-destructive { color: var(--aw-danger); }
+:root[data-theme="dark"] .toast { background: var(--aw-raised); color: var(--aw-text); box-shadow: 0 10px 28px #0006; }

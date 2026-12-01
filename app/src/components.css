@@ -1,0 +1,137 @@
+@import "tailwindcss/theme";
+@import "tailwindcss/utilities";
+@import "./cuelark-utilities.css";
+@source "./**/*.{ts,tsx}";
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --ws-background: #ffffff;
+  --ws-foreground: #203b46;
+  --ws-card: #ffffff;
+  --ws-card-foreground: #203b46;
+  --ws-muted: #edf3f1;
+  --ws-muted-foreground: #71868a;
+  --ws-accent: #e8f2ee;
+  --ws-accent-foreground: #315e52;
+  --ws-border: #dce8e4;
+  --ws-ring: #2b79b8;
+  --ws-success: #46806c;
+  --ws-warning: #b27b35;
+  --ws-destructive: #b24848;
+  --ws-primary: #39765c;
+  --ws-primary-foreground: #ffffff;
+  --ws-secondary: #edf3f1;
+  --ws-secondary-foreground: #203b46;
+  --ws-popover: #ffffff;
+  --ws-popover-foreground: #203b46;
+  --ws-input: #dce8e4;
+  --ws-signal: #39765c;
+  --ws-signal-foreground: #ffffff;
+  --cl-highlight: rgb(255 255 255 / 0.16);
+  --cl-shade: rgb(0 0 0 / 0.08);
+  --cl-mark: #cbd7d1;
+  --cl-marks: 0;
+  --cl-density: 1;
+  --cl-motion: 1;
+  --radius: 0.5rem;
+  --background: var(--ws-background);
+  --foreground: var(--ws-foreground);
+  --card: var(--ws-card);
+  --card-foreground: var(--ws-card-foreground);
+  --muted: var(--ws-muted);
+  --muted-foreground: var(--ws-muted-foreground);
+  --accent: var(--ws-accent);
+  --accent-foreground: var(--ws-accent-foreground);
+  --border: var(--ws-border);
+  --ring: var(--ws-ring);
+  --success: var(--ws-success);
+  --warning: var(--ws-warning);
+  --destructive: var(--ws-destructive);
+  --primary: var(--ws-primary);
+  --primary-foreground: var(--ws-primary-foreground);
+  --secondary: var(--ws-secondary);
+  --secondary-foreground: var(--ws-secondary-foreground);
+  --popover: var(--ws-popover);
+  --popover-foreground: var(--ws-popover-foreground);
+  --input: var(--ws-input);
+  --signal: var(--ws-signal);
+  --signal-foreground: var(--ws-signal-foreground);
+}
+
+@theme inline {
+  --color-background: var(--ws-background);
+  --color-foreground: var(--ws-foreground);
+  --color-card: var(--ws-card);
+  --color-card-foreground: var(--ws-card-foreground);
+  --color-muted: var(--ws-muted);
+  --color-muted-foreground: var(--ws-muted-foreground);
+  --color-accent: var(--ws-accent);
+  --color-accent-foreground: var(--ws-accent-foreground);
+  --color-border: var(--ws-border);
+  --color-ring: var(--ws-ring);
+  --color-success: var(--ws-success);
+  --color-warning: var(--ws-warning);
+  --color-destructive: var(--ws-destructive);
+  --color-primary: var(--ws-primary);
+  --color-primary-foreground: var(--ws-primary-foreground);
+  --color-secondary: var(--ws-secondary);
+  --color-secondary-foreground: var(--ws-secondary-foreground);
+  --color-popover: var(--ws-popover);
+  --color-popover-foreground: var(--ws-popover-foreground);
+  --color-input: var(--ws-input);
+  --color-signal: var(--ws-signal);
+  --color-signal-foreground: var(--ws-signal-foreground);
+  --color-mark: var(--cl-mark);
+  --spacing-ctl-xs: calc(var(--cl-density) * 1.5rem);
+  --spacing-ctl-sm: calc(var(--cl-density) * 1.75rem);
+  --spacing-ctl-md: calc(var(--cl-density) * 2rem);
+  --spacing-ctl-lg: calc(var(--cl-density) * 2.5rem);
+  --shadow-control: 0 1px 2px var(--cl-shade);
+  --shadow-raised: 0 1px 2px var(--cl-shade), 0 8px 24px -12px var(--cl-shade);
+  --shadow-overlay: 0 1px 2px var(--cl-shade), 0 16px 40px -12px var(--cl-shade), 0 32px 64px -24px var(--cl-shade);
+  --ease-cue: cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+:where(button, input, textarea, select) {
+  font: inherit;
+  color: inherit;
+}
+
+:where(button) {
+  appearance: none;
+  border: 0;
+  background: transparent;
+}
+
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="file"]), textarea, select) {
+  border: 0;
+  background: transparent;
+}
+
+/* Scope the list and button reset to the file tree. */
+#file-tree-component :is(ul, li) {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+#file-tree-component button {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+#file-tree-component button:hover {
+  background: var(--ws-muted);
+}
+
+#file-tree-component [aria-selected="true"] button {
+  background: var(--ws-accent);
+}
+
+#file-tree-component [data-slot="file-tree"] {
+  border: 0;
+  background: transparent;
+  padding: 0;
+}

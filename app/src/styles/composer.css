@@ -390,9 +390,10 @@
   .composer-toolbar-divider { display: none; }
 
   :is(.composer-attach, .paper-composer-control, .composer-command-trigger, .composer-mention-trigger, .composer-submit, .composer-toolbar select) {
-    font-size: var(--main-composer-label-size);
     border-radius: 999px;
   }
+
+  :is(.paper-composer-control, .composer-submit) { font-size: var(--main-composer-label-size); }
 
   :is(.composer-attach, .paper-composer-control, .composer-command-trigger, .composer-mention-trigger, .composer-toolbar select) {
     border-color: transparent;
@@ -405,14 +406,31 @@
   .paper-composer-control > svg { color: var(--composer-muted); }
 
   .composer-attach {
-    width: 35px;
-    padding: 0;
-    gap: 0;
-    font-size: 0;
+    position: relative;
   }
 
-  .composer-attach > span { font-size: 0; }
-  .composer-attach > svg { width: 18px; height: 18px; }
+  /* Keep the label and icon footprint in flow to preserve the button’s intrinsic width. */
+  .composer-attach::before {
+    content: "";
+    flex: 0 0 var(--paper-icon-size, 16px);
+  }
+
+  .composer-attach:is(:enabled, :disabled) {
+    color: transparent;
+    -webkit-text-fill-color: transparent;
+    forced-color-adjust: none;
+  }
+
+  .composer-attach > svg {
+    position: absolute;
+    inset: 0;
+    margin: auto;
+    width: 18px;
+    height: 18px;
+    color: var(--composer-text);
+  }
+
+  .composer-attach:disabled > svg { color: var(--composer-muted); }
   :is(.composer-command-trigger, .composer-mention-trigger) { font-size: 12.8px; }
   .composer-submit:disabled { border-color: transparent; }
   .paper-composer-usage-button { border-radius: 50%; }
@@ -430,6 +448,14 @@
   :is(.composer-attach, .paper-composer-control, .composer-command-trigger, .composer-mention-trigger, .composer-toolbar select):not(:disabled):is(:hover, [aria-expanded="true"]) {
     border-color: transparent;
     background-color: color-mix(in srgb, var(--composer-text) 8%, var(--composer-field));
+  }
+}
+
+@media (forced-colors: active) {
+  .paper-composer:is(.new-chat-prompt, :has(.paper-composer-provider-trigger)) {
+    .composer-attach > svg { color: ButtonText; }
+    .composer-attach:disabled > svg { color: GrayText; }
+    .composer-attach:focus-visible { outline-color: Highlight; }
   }
 }
 

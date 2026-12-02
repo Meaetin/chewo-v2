@@ -11,7 +11,7 @@ export function emptyState(): WorkspaceState {
     terminals: [],
     activeProjectId: null,
     activeSessionId: null,
-    ui: { rightOpen: true, rightWidth: 330 },
+    ui: { rightOpen: true, rightWidth: 324 },
   };
 }
 
@@ -52,6 +52,10 @@ export class StateStore {
       this.state.terminals.some((terminal) => terminal.endedAt === null) ||
       this.state.sessions.some((chat) =>
         chat.setup?.state === "creating" ||
+        chat.messages.some((message) => message.question?.status === "waiting") ||
+        chat.specialists?.some((agent) => agent.status === "running" || agent.status === "waiting") ||
+        chat.messages.some((message) => message.delivery?.status === "queued" || message.delivery?.status === "starting") ||
+        (chat.workflow && "question" in chat.workflow) ||
         chat.conversation?.status === "running" ||
         chat.conversation?.status === "waiting" ||
         (chat.workflow &&
@@ -69,6 +73,21 @@ export class StateStore {
         }
         for (const chat of draft.sessions) {
           const work = chat.workflow;
+          const interrupted = new Set<string>();
+          for (const specialist of chat.specialists ?? []) {
+            if (specialist.status !== "running" && specialist.status !== "waiting") continue;
+            specialist.status = "failed";
+            if (specialist.activeMessageId) interrupted.add(specialist.activeMessageId);
+            delete specialist.activeMessageId;
+          }
+          if (work && "question" in work) delete work.question;
+          for (const message of chat.messages) {
+            if (message.question?.status === "waiting") message.question.status = "closed";
+            if (message.delivery && (interrupted.has(message.id) ||
+              message.delivery.status === "queued" || message.delivery.status === "starting")) {
+              message.delivery = { status: "failed", detail: "The app closed before this message finished. Retry to continue." };
+            }
+          }
           if (
             work &&
             ["planning", "execution", "integration", "review"].includes(
@@ -79,9 +98,6 @@ export class StateStore {
             work.detail = work.direct
               ? "The app stopped during direct work. Review the project files before retrying."
               : "The app stopped during the workflow. Review the saved state before retrying.";
-            const question = chat.messages.find((item) => item.id === work.question?.id);
-            if (question?.question?.status === "waiting") question.question.status = "closed";
-            delete work.question;
             for (const agent of work.agents) {
               if (agent.status === "running" || agent.status === "waiting") {
                 agent.status = "failed";
@@ -109,9 +125,6 @@ export class StateStore {
             chat.conversation.status = "cancelled";
             chat.conversation.detail =
               "The app closed during this turn. Retry to continue.";
-            const question = chat.messages.find((item) =>
-              item.id === chat.conversation?.question?.id);
-            if (question?.question?.status === "waiting") question.question.status = "closed";
             delete chat.conversation.question;
             chat.audit.push({
               id: randomUUID(),

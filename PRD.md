@@ -1,7 +1,7 @@
 # Agent Workstation — Product Requirements Document
 
 **Status:** Design selected, 23 November 2026  
-**Decision state:** The user approved the conversation-workbench design study. The [implementation plan](IMPLEMENTATION_PLAN.md) sets out testable build phases. After the [Phase 0 probe](phase0/RESULTS.md), the user chose a Codex-first implementation; Claude remains a planned provider and requires a working CLI session before integration. Automatic local checks require a proven restricted runner or user approval.
+**Decision state:** The user approved the conversation-workbench design study and the shared agent chat designs. The [implementation plan](IMPLEMENTATION_PLAN.md) defines the shared conversation and direct-reply behavior and takes precedence over the original interaction model below. After the [Phase 0 probe](phase0/RESULTS.md), the user chose a Codex-first implementation; Claude remains a planned provider and requires a working CLI session before integration. Automatic local checks require a proven restricted runner or user approval.
 
 ## 1. Product summary
 

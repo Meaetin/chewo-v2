@@ -108,30 +108,27 @@
   background: transparent;
 }
 
-/* Scope the list and button reset to the file tree. */
-#file-tree-component :is(ul, li) {
+[data-slot="file-tree"] :where(ul, li) {
   list-style: none;
   margin: 0;
   padding: 0;
 }
 
-#file-tree-component button {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
+.file-tree-container {
+  --file-git-green: #286447;
+  --file-git-amber: #80520e;
+  --file-git-red: #982d44;
+  --file-git-blue: #315f9a;
 }
 
-#file-tree-component button:hover {
-  background: var(--ws-muted);
+:root[data-theme="dark"] .file-tree-container {
+  --file-git-green: var(--ws-success);
+  --file-git-amber: var(--ws-warning);
+  --file-git-red: var(--ws-destructive);
+  --file-git-blue: #a9bfea;
 }
 
-#file-tree-component [aria-selected="true"] button {
-  background: var(--ws-accent);
-}
-
-#file-tree-component [data-slot="file-tree"] {
-  border: 0;
-  background: transparent;
-  padding: 0;
-}
+.file-tree-container :is([data-git-status="untracked"], [data-git-status="added"]) { color: var(--file-git-green); }
+.file-tree-container [data-git-status="modified"] { color: var(--file-git-amber); }
+.file-tree-container :is([data-git-status="deleted"], [data-git-status="conflicted"]) { color: var(--file-git-red); }
+.file-tree-container :is([data-git-status="renamed"], [data-git-status="copied"], [data-git-status="mixed"]) { color: var(--file-git-blue); }

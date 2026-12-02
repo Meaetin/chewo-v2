@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { lstat, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import type {
+  ChatAttachment,
   Project,
   ProjectGitState,
   WorkspaceState,
@@ -186,6 +187,7 @@ export class WorkspaceService {
   async addUserMessage(
     sessionId: string,
     text: string,
+    attachments: ChatAttachment[] = [],
   ): Promise<WorkspaceState> {
     if (typeof text !== "string" || !text.trim() || text.length > 20_000) {
       throw new Error("Message must contain 1–20,000 characters.");
@@ -199,6 +201,7 @@ export class WorkspaceService {
         id: randomUUID(),
         role: "user",
         text: text.trim(),
+        ...(attachments.length > 0 ? { attachments } : {}),
         createdAt: now,
       });
       if (first) session.title = text.trim().split(/\r?\n/)[0]!.slice(0, 60);

@@ -225,13 +225,4 @@
 :root[data-theme="dark"] :is(.tree-caret, .folder-symbol, .file-symbol) { color: var(--aw-subtle); }
 :root[data-theme="dark"] .changed-indicator { background: var(--aw-accent); }
 
-:root[data-theme="dark"] #file-tree-component { color: var(--aw-muted); }
-:root[data-theme="dark"] #file-tree-component [data-slot="file-tree"] { background: transparent; border-color: var(--aw-border); }
-:root[data-theme="dark"] #file-tree-component button { color: var(--aw-muted); }
-:root[data-theme="dark"] #file-tree-component button:hover { background: var(--aw-hover); }
-:root[data-theme="dark"] #file-tree-component [aria-selected="true"] button { background: var(--aw-accent-bg); color: var(--aw-text); }
-:root[data-theme="dark"] #file-tree-component .text-muted-foreground { color: var(--aw-subtle); }
-:root[data-theme="dark"] #file-tree-component .text-warning { color: var(--aw-warning); }
-:root[data-theme="dark"] #file-tree-component .text-success { color: var(--aw-success); }
-:root[data-theme="dark"] #file-tree-component .text-destructive { color: var(--aw-danger); }
 :root[data-theme="dark"] .toast { background: var(--aw-raised); color: var(--aw-text); box-shadow: 0 10px 28px #0006; }

@@ -32,7 +32,7 @@ try {
   await rm(path.join(resources, "default_app.asar"));
   await mkdir(path.join(application, "dist"), { recursive: true });
   await writeFile(path.join(application, "package.json"), JSON.stringify({ name, version, main }));
-  for (const asset of ["main.cjs", "preload.cjs", "renderer.js", "renderer.css", "index.html", "roles"]) {
+  for (const asset of ["main.cjs", "preload.cjs", "renderer.js", "renderer.css", "index.html", "roles", "fonts"]) {
     await cp(path.join(root, "dist", asset), path.join(application, "dist", asset), { recursive: true });
   }
 

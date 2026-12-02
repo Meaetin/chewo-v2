@@ -10,7 +10,7 @@ import type {
 
 type PickerOption = { id: string; label: string; detail?: string; badge?: string; unavailable?: boolean };
 
-function Picker({ name, value, detail, selected, options, disabled, empty, className, onSelect }: {
+function Picker({ name, value, detail, selected, options, disabled, empty, onSelect }: {
   name: string;
   value: string;
   detail: string;
@@ -18,7 +18,6 @@ function Picker({ name, value, detail, selected, options, disabled, empty, class
   options: PickerOption[];
   disabled?: boolean;
   empty?: ReactNode;
-  className?: string;
   onSelect: (id: string) => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -38,7 +37,7 @@ function Picker({ name, value, detail, selected, options, disabled, empty, class
 
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
-      <Popover.Trigger type="button" aria-label={name} className={className ? `paper-composer-control ${className}` : "paper-composer-control"} disabled={disabled}
+      <Popover.Trigger type="button" aria-label={name} className="paper-composer-control" disabled={disabled}
         title={`${name} · ${value}`} onKeyDown={(event) => {
           if (!open && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
             event.preventDefault();
@@ -101,23 +100,23 @@ export function ComposerProviderControls({ controls, selection, locked, disabled
 
   return (
     <>
-      <Picker name="Provider" value="Codex" selected="codex" disabled={disabled} className="paper-composer-provider-trigger"
+      <Picker name="Provider" value="Codex" selected="codex" disabled={disabled}
         detail={locked ? "This chat uses Codex" : "Choose before your first message"} options={[
           { id: "codex", label: "Codex", detail: locked ? "Current chat" : "OpenAI", badge: "C" },
           { id: "claude", label: "Claude", detail: "Claude support is unavailable in this build.", badge: "A", unavailable: true },
         ]} onSelect={() => {}} />
       {model && (
-        <div className="paper-composer-model-effort">
-          <Picker name="Model" value={model.label} detail="Codex" selected={selection?.model ?? model.id} disabled={disabled}
-            options={models.map((item) => ({ id: item.id, label: item.label, detail: item.isDefault ? "Provider default" : undefined }))}
-            onSelect={(id) => onSelect({ model: id })} />
-          <Picker name="Reasoning" value={shownEffort ? capitalize(shownEffort) : "Default"} detail={model.label}
-            className="paper-composer-effort-trigger" selected={effort ?? ""} disabled={disabled} options={model.efforts.length ? [
-              { id: "", label: "Default", detail: "Use this model’s default" },
-              ...model.efforts.map(({ id, description }) => ({ id, label: capitalize(id), detail: description })),
-            ] : []} empty={<><strong>Reasoning level is managed by this model.</strong><small>Choose another model to set it manually.</small></>}
-            onSelect={(id) => onSelect({ model: model.id, effort: id || undefined })} />
-        </div>
+        <Picker name="Model" value={model.label} detail="Codex" selected={selection?.model ?? model.id} disabled={disabled}
+          options={models.map((item) => ({ id: item.id, label: item.label, detail: item.isDefault ? "Provider default" : undefined }))}
+          onSelect={(id) => onSelect({ model: id })} />
+      )}
+      {model && (
+        <Picker name="Reasoning" value={`Reasoning · ${shownEffort ? capitalize(shownEffort) : "Default"}`} detail={model.label}
+          selected={effort ?? ""} disabled={disabled} options={model.efforts.length ? [
+            { id: "", label: "Default", detail: "Use this model’s default" },
+            ...model.efforts.map(({ id, description }) => ({ id, label: capitalize(id), detail: description })),
+          ] : []} empty={<><strong>Reasoning level is managed by this model.</strong><small>Choose another model to set it manually.</small></>}
+          onSelect={(id) => onSelect({ model: model.id, effort: id || undefined })} />
       )}
     </>
   );

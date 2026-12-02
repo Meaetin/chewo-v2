@@ -23,6 +23,8 @@ body { padding: 0; margin: 0; background: var(--ws-background, #fff); }
   font-family: inherit;
 }
 .chat-pane { min-height: 0; }
+.workspace-chat-layout { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+.workspace-chat-layout[hidden] { display: none; }
 .scenario-view { overflow: hidden; }
 .scenario-chat-scroll { overflow-y: auto; }
 .scenario-conversation { min-height: 0; }
@@ -74,11 +76,42 @@ body { padding: 0; margin: 0; background: var(--ws-background, #fff); }
   white-space: nowrap;
 }
 .new-chat-prompt > div:last-child { flex-wrap: wrap; }
+.composer-provider-indicator { color: var(--ws-muted-foreground); font-size: 10px; white-space: nowrap; }
+.composer-submit { margin-inline-start: auto; }
+.composer-toolbar .composer-keyboard-hint { margin-inline-start: 2px; order: 1; }
+.composer-toolbar .composer-submit { order: 2; }
+.message-attachments { display: flex; flex-wrap: wrap; gap: 5px; margin: 7px 0 0; padding: 0; list-style: none; }
+.message-attachments > li { max-width: 100%; padding: 2px 6px; border: 1px solid var(--ws-border); border-radius: 5px; font-size: 11px; overflow-wrap: anywhere; }
+.workflow-agent-question { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: min(760px, calc(100% - 42px)); margin: 0 auto 6px; }
+.workflow-agent-question p { margin: 0; overflow-wrap: anywhere; }
 .chat-question-label { display: block; margin-bottom: 5px; }
+.chat-question-actions { margin-top: 6px; }
+.chat-reply-context { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 8px; color: var(--ws-primary); }
+.chat-reply-context > span { display: grid; min-width: 0; gap: 2px; }
+.chat-reply-context small { color: var(--ws-muted-foreground); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-reply-context button { flex-shrink: 0; }
+.composer-mention-popup { position: absolute; z-index: 6; bottom: calc(100% + 7px); inset-inline-end: 0; width: min(350px, 100%); padding: 10px; border: 1px solid var(--ws-border); border-radius: 9px; color: var(--ws-popover-foreground); background: var(--ws-popover); box-shadow: 0 8px 24px #0003; }
+.new-chat-prompt .composer-mention-popup { max-height: min(350px, calc(50dvh - 112px)); overflow-y: auto; overscroll-behavior: contain; }
+.composer-mention-popup > strong { display: block; margin: 0 5px 5px; }
+.composer-mention-popup > p { margin: 5px; color: var(--ws-muted-foreground); }
+.composer-mention-option { display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%; padding: 8px; border-radius: 6px; text-align: left; }
+.composer-mention-option:is([aria-selected="true"], :hover, :focus-visible) { background: var(--ws-accent); color: var(--ws-accent-foreground); }
+.composer-mention-option small { color: var(--ws-muted-foreground); }
+.chat-mention-delivery { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; margin-top: 4px; font-size: 11px; }
+.chat-mention-delivery > span { text-transform: capitalize; }
+.specialist-activity .agent-view-state { text-transform: capitalize; }
+.specialist-activity-error { color: var(--ws-destructive); margin: 0 16px 6px; }
 .chat-workflow { width: 100%; min-width: 0; }
 .chat-workflow .workflow-content { padding: 0; overflow: visible; }
+.workflow-transcript-card { display: grid; gap: 6px; align-self: flex-start; width: min(100%, 620px); padding: 12px 15px; border: 1px solid var(--ws-border); border-radius: 8px; color: var(--ws-foreground); background: var(--ws-card); overflow-wrap: anywhere; }
+.workflow-transcript-card :is(p, ul, pre) { margin: 0; }
+.workflow-transcript-card > button { justify-self: start; }
+.workflow-transcript-card summary { cursor: pointer; color: var(--ws-primary); }
+.workflow-transcript-event { margin: 0; text-align: center; color: var(--ws-muted-foreground); font-size: 11px; }
 .inline-checkout { width: 100%; }
 .inline-checkout-content { display: grid; justify-items: start; gap: 8px; }
+.inline-checkout .checkout-review-files { width: 100%; max-height: min(220px, 32vh); overflow-y: auto; }
+.workflow-plan-error { color: var(--ws-destructive); }
 .live-conversation { flex: 1; min-height: 0; height: 100%; }
 .live-conversation-content { width: min(100%, 790px); margin: 0 auto; padding: 27px 36px; gap: 21px; }
 .live-user-content { max-width: min(80%, 580px); white-space: pre-wrap; overflow-wrap: anywhere; }

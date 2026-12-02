@@ -1,26 +1,36 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
-  CheckoutPreview,
+  CheckoutReview,
   CheckoutSelection,
   ProjectGitState,
   WorkspaceState,
   WorkstationSession,
 } from "./shared/contracts";
 
-export function CheckoutPane({ chat, gitState, onState, onBack, approvePlan }: {
+export function CheckoutPane({ chat, gitState, onState, onBack, approvePlan, initialReview }: {
   chat: WorkstationSession | undefined;
   gitState?: ProjectGitState;
   onState: (state: WorkspaceState) => void;
   onBack: () => void;
-  approvePlan?: (selection: CheckoutSelection) => Promise<WorkspaceState>;
+  approvePlan?: (selection: CheckoutSelection) => Promise<void>;
+  initialReview?: CheckoutReview;
 }) {
-  const [review, setReview] = useState<
-    { id: string; preview: CheckoutPreview } | null
-  >(null);
+  const [review, setReview] = useState<CheckoutReview | null>(initialReview ?? null);
   const [selected, setSelected] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const reviewPrompt = useRef<HTMLParagraphElement>(null);
+  const inline = Boolean(approvePlan);
   const direct = gitState === "none" || gitState === "unborn";
+  const needsCheckout = chat?.projectId && (!chat.checkout || chat.workflow?.replaceCheckout);
+  const requiredFiles = review?.preview.requiredFiles ?? [];
+  const unavailableFiles = requiredFiles.filter((path) =>
+    !review?.preview.files.some((file) => file.path === path && file.after !== null));
+  const selectedRequiredFiles = requiredFiles.every((path) => selected.includes(path));
+  useEffect(() => {
+    if (inline && review) reviewPrompt.current?.focus();
+  }, [inline, review]);
+
   async function inspect() {
     if (!chat) return;
     setBusy(true);
@@ -40,8 +50,7 @@ export function CheckoutPane({ chat, gitState, onState, onBack, approvePlan }: {
     setError("");
     try {
       if (approvePlan) {
-        if (choice === "cancel") onBack();
-        else onState(await approvePlan({ id: review.id, choice, files: selected }));
+        if (choice !== "cancel") await approvePlan({ id: review.id, choice, files: selected });
       } else {
         onState(await window.workstation.startCheckout(
           chat.id,
@@ -57,6 +66,9 @@ export function CheckoutPane({ chat, gitState, onState, onBack, approvePlan }: {
       setBusy(false);
     }
   }
+  const backToPlan = <button type="button" className="back-button" disabled={busy} onClick={onBack}>
+    Back to plan
+  </button>;
   return (
     <section className={approvePlan ? "inline-checkout" : "activity-view pane-view"} aria-label="Session worktree">
       {!approvePlan && <div className="file-view-header">
@@ -102,25 +114,39 @@ export function CheckoutPane({ chat, gitState, onState, onBack, approvePlan }: {
         {chat?.projectId && !chat.checkout && direct && (
           <p>This project uses direct folder edits. Ask for a change in the chat and approve the plan there.</p>
         )}
-        {chat?.projectId && !chat.checkout && !review && !direct && (
-          <button
-            className="live-primary-button"
-            disabled={busy}
-            onClick={() => void inspect()}
-          >
-            Review project checkout
-          </button>
+        {needsCheckout && !review && !direct && (
+          <div className="checkout-actions">
+            <button
+              type="button"
+              className="live-primary-button"
+              disabled={busy}
+              onClick={() => void inspect()}
+            >
+              {busy ? "Checking local changes…" : "Review project checkout"}
+            </button>
+            {approvePlan && backToPlan}
+          </div>
         )}
         {review && (
           <>
+            {approvePlan && (
+              <p ref={reviewPrompt} tabIndex={-1}>
+                {requiredFiles.length
+                  ? "Include the required local files so the agent has the source covered by the plan."
+                  : review.preview.dirty
+                  ? "This project has uncommitted changes. Start from the last commit or choose which local changes to include."
+                  : "Confirm the starting commit for this plan."}
+              </p>
+            )}
             <p>
               Base commit <code>{review.preview.baseCommit}</code>
             </p>
-            {review.preview.dirty && (
-              <p>
-                Choose which local changes to include. Expand each file to
-                review its contents.
-              </p>
+            {unavailableFiles.length > 0 && (
+              <p role="alert">Required files could not be included: {unavailableFiles.join(", ")}. Commit the files and prepare a new plan.</p>
+            )}
+            {review.preview.files.length > 0 && (
+              <p>{approvePlan ? "Expand each file to review its contents."
+                : "Choose which local changes to include. Expand each file to review its contents."}</p>
             )}
             {review.preview.omitted > 0 && (
               <p>
@@ -128,38 +154,43 @@ export function CheckoutPane({ chat, gitState, onState, onBack, approvePlan }: {
                 unsupported or oversized changes are excluded.
               </p>
             )}
-            {review.preview.files.map((file) => (
-              <div className="activity-event" key={file.path}>
-                <label>
-                  <input
-                    type="checkbox"
-                    checked={selected.includes(file.path)}
-                    disabled={busy}
-                    onChange={(event) =>
-                      setSelected(
-                        event.target.checked
-                          ? [...selected, file.path]
-                          : selected.filter((item) =>
-                            item !== file.path
-                          ),
-                      )}
-                  />{" "}
-                  {file.path}
-                  {file.executable ? " (executable)" : ""}
-                </label>
-                <details>
-                  <summary>Review contents</summary>
-                  <h4>Base commit</h4>
-                  <pre className="snapshot-contents">{file.before ?? "File absent"}</pre>
-                  <h4>Working copy</h4>
-                  <pre className="snapshot-contents">{file.after ?? "File deleted"}</pre>
-                </details>
+            {review.preview.files.length > 0 && (
+              <div className="checkout-review-files">
+                {review.preview.files.map((file) => (
+                  <div className="activity-event" key={file.path}>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={selected.includes(file.path)}
+                        disabled={busy || (file.after === null && Boolean(chat?.workflow?.sourceFiles?.includes(file.path)))}
+                        onChange={(event) =>
+                          setSelected(
+                            event.target.checked
+                              ? [...selected, file.path]
+                              : selected.filter((item) =>
+                                item !== file.path
+                              ),
+                          )}
+                      />{" "}
+                      {file.path}
+                      {requiredFiles.includes(file.path) ? " (required)" : ""}
+                      {file.executable ? " (executable)" : ""}
+                    </label>
+                    <details>
+                      <summary>Review contents</summary>
+                      <h4>Base commit</h4>
+                      <pre className="snapshot-contents">{file.before ?? "File absent"}</pre>
+                      <h4>Working copy</h4>
+                      <pre className="snapshot-contents">{file.after ?? "File deleted"}</pre>
+                    </details>
+                  </div>
+                ))}
               </div>
-            ))}
+            )}
             <div className="checkout-actions">
               <button
                 className="live-primary-button"
-                disabled={busy}
+                disabled={busy || requiredFiles.length > 0}
                 onClick={() => void start("commit")}
               >
                 {approvePlan ? "Approve from last commit" : "Start from last commit"}
@@ -167,20 +198,20 @@ export function CheckoutPane({ chat, gitState, onState, onBack, approvePlan }: {
               {review.preview.files.length > 0 && (
                 <button
                   className="live-primary-button"
-                  disabled={busy || !selected.length}
+                  disabled={busy || !selected.length || !selectedRequiredFiles}
                   onClick={() => void start("snapshot")}
                 >
                   {approvePlan ? "Approve with selected changes" : "Include selected changes"}
                 </button>
               )}
-              <button
+              {approvePlan ? backToPlan : <button
                 className="back-button"
                 disabled={busy}
                 onClick={() =>
                   void start("cancel")}
               >
-                {approvePlan ? "Back to plan" : "Cancel setup"}
-              </button>
+                Cancel setup
+              </button>}
             </div>
           </>
         )}

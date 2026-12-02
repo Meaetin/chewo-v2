@@ -3,7 +3,8 @@ import { lstat, mkdir, realpath, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type {
   Checkout,
-  CheckoutPreview,
+  CheckoutReview,
+  CheckoutSelection,
   SnapshotFile,
   WorkspaceState,
   WorkstationSession,
@@ -97,20 +98,17 @@ export async function ensureSafeDestination(
 }
 
 export class WorktreeService {
-  private previews = new Map<
-    string,
-    { id: string; preview: CheckoutPreview }
-  >();
+  private previews = new Map<string, CheckoutReview>();
 
   constructor(
     private readonly store: StateStore,
     private readonly directory: string,
   ) {}
 
-  async preview(id: string) {
+  async preview(id: string): Promise<CheckoutReview> {
     const state = this.store.snapshot();
     const chat = activeChat(state, id);
-    if (chat.checkout || chat.setup?.state === "creating") {
+    if ((chat.checkout && !chat.workflow?.replaceCheckout) || chat.setup?.state === "creating") {
       throw new Error("This chat already has a worktree or setup in progress.");
     }
     const root = projectRoot(state, chat);
@@ -130,6 +128,14 @@ export class WorktreeService {
       "--untracked-files=all",
     ))
       .split("\0").filter(Boolean);
+    const sources = chat.workflow?.sourceFiles ?? [];
+    const sourceEntries = sources.length
+      ? await git(root, "ls-tree", "-rz", baseCommit, "--", ...sources)
+      : "";
+    const baseFiles = new Set(sourceEntries.split("\0").filter(Boolean).map((entry) => entry.slice(entry.indexOf("\t") + 1)));
+    const requiredFiles = sources.filter((file) => !baseFiles.has(file));
+    const required = new Set(requiredFiles);
+    changes.sort((a, b) => Number(required.has(b.slice(3))) - Number(required.has(a.slice(3))));
     const files: SnapshotFile[] = [];
     for (const line of changes.slice(0, 40)) {
       if (/^(DD|AU|UD|UA|DU|AA|UU)/.test(line)) continue;
@@ -150,13 +156,18 @@ export class WorktreeService {
         dirty: changes.length > 0,
         files,
         omitted: changes.length - files.length,
+        requiredFiles,
       },
     };
     this.previews.set(id, result);
     return result;
   }
 
-  async start(
+  validateSelection(id: string, selection: CheckoutSelection, expectedBase?: string) {
+    this.reviewedSelection(id, selection.id, selection.choice, selection.files, expectedBase);
+  }
+
+  private reviewedSelection(
     id: string,
     previewId: string,
     choice: "commit" | "snapshot" | "cancel",
@@ -176,7 +187,6 @@ export class WorktreeService {
     if (expectedBase && saved.preview.baseCommit !== expectedBase) {
       throw new Error("The project base changed after planning. Prepare a new plan.");
     }
-    this.previews.delete(id);
     const state = this.store.snapshot();
     const chat = activeChat(state, id);
     const root = projectRoot(state, chat);
@@ -189,6 +199,31 @@ export class WorktreeService {
     ) {
       throw new Error("Select files shown in the reviewed snapshot.");
     }
+    const reviewed = choice === "snapshot" ? selected as SnapshotFile[] : [];
+    if (choice !== "cancel") {
+      const missing = new Set(saved.preview.requiredFiles);
+      for (const file of reviewed) {
+        if (file.after !== null) {
+          missing.delete(file.path);
+        } else if (chat.workflow?.sourceFiles?.includes(file.path)) {
+          missing.add(file.path);
+        }
+      }
+      if (missing.size) throw new Error(`Include the planned source files in the worktree: ${[...missing].join(", ")}.`);
+    }
+    return { saved, chat, root, reviewed };
+  }
+
+  async start(
+    id: string,
+    previewId: string,
+    choice: "commit" | "snapshot" | "cancel",
+    files: string[],
+    expectedBase?: string,
+  ) {
+    const { saved, chat, root, reviewed } = this.reviewedSelection(id, previewId, choice, files, expectedBase);
+    this.previews.delete(id);
+    const previous = chat.workflow?.replaceCheckout ? chat.checkout : undefined;
     const suffix = randomUUID();
     const target = {
       branch: `workstation/session-${suffix}`,
@@ -196,7 +231,7 @@ export class WorktreeService {
     };
     await this.store.update((draft) => {
       const current = activeChat(draft, id);
-      if (current.checkout || current.setup?.state === "creating") {
+      if (current.checkout?.path !== previous?.path || current.setup?.state === "creating") {
         throw new Error("Worktree setup already started.");
       }
       current.setup = choice === "cancel"
@@ -215,13 +250,20 @@ export class WorktreeService {
     if (choice === "cancel") return this.store.snapshot();
 
     try {
+      if (previous) {
+        const branch = (await git(previous.path, "branch", "--show-current")).trim();
+        const head = (await git(previous.path, "rev-parse", "HEAD")).trim();
+        const dirty = await git(previous.path, "status", "--porcelain=v1", "--untracked-files=all");
+        if (branch !== previous.branch || head !== previous.startCommit || dirty.trim()) {
+          throw new Error("The session worktree changed. Review its changes before replacing it.");
+        }
+      }
       await checkCheckoutConfig(root);
       const base = (await git(root, "rev-parse", "--verify", "HEAD^{commit}"))
         .trim();
       if (base !== saved.preview.baseCommit) {
         throw new Error("HEAD changed. Review the new base commit.");
       }
-      const reviewed = choice === "snapshot" ? selected as SnapshotFile[] : [];
       for (const file of reviewed) {
         const live = await snapshotFile(root, base, file.path);
         if (JSON.stringify(live) !== JSON.stringify(file)) {
@@ -279,6 +321,10 @@ export class WorktreeService {
         current.branchName = checkout.branch;
         current.worktreePath = checkout.path;
         delete current.setup;
+        if (previous && current.workflow) {
+          delete current.workflow.replaceCheckout;
+          audit(current, "checkout_replaced", `Preserved the prior branch ${previous.branch} for inspection.`);
+        }
         audit(current, "checkout_ready", `${checkout.branch} · ${base}`);
         if (reviewed.length) {
           audit(

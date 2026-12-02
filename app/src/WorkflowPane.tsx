@@ -1,7 +1,11 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
+import { specialistLabel } from "./shared/agent-roster";
 import { CheckoutPane } from "./CheckoutPane";
-import { Confirmation } from "./registry/cuelark/ui/confirmation";
+import { AssistantProse, ChatStatus } from "./ChatSurfaces";
+import { WorkflowAgentActivityPane } from "./WorkflowAgentActivityPane";
 import type {
+  CheckoutReview,
+  CheckoutSelection,
   WorkflowCheck,
   ProjectGitState,
   WorkspaceState,
@@ -9,22 +13,19 @@ import type {
 } from "./shared/contracts";
 
 export function roleLabel(role: string) {
-  return ({
-    "product-ux": "Product & UX",
-    orchestrator: "Orchestrator",
-    web: "Web developer",
-    reviewer: "Code reviewer",
-    backend: "Backend developer",
-  } as Record<string, string>)[role] ?? role;
+  return specialistLabel(role);
 }
 
-export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedded }: {
+export type WorkflowSection = "status" | "plan" | "review" | "local" | "verification" | "checks" | "report";
+
+export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedded, sections }: {
   chat: WorkstationSession | undefined;
   agentId?: string;
   gitState?: ProjectGitState;
   onBack: () => void;
   onState: (state: WorkspaceState) => void;
   embedded?: boolean;
+  sections?: WorkflowSection[];
 }) {
   const [intent, setIntent] = useState("");
   const [files, setFiles] = useState("");
@@ -44,14 +45,26 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
   const [waiver, setWaiver] = useState<WorkflowCheck["kind"]>("local");
   const [reason, setReason] = useState("");
   const [diff, setDiff] = useState<{ revision?: string; text: string }>();
-  const [busy, setBusy] = useState(false);
+  const [pendingAction, setPendingAction] = useState<"approve" | "checkout" | "other">();
+  const busy = pendingAction !== undefined;
   const [error, setError] = useState("");
-  const [showCheckoutReview, setShowCheckoutReview] = useState(false);
+  const [checkoutReview, setCheckoutReview] = useState<{ revision: string; checkout: CheckoutReview }>();
+  const approveButton = useRef<HTMLButtonElement>(null);
+  const [requestingChanges, setRequestingChanges] = useState(false);
+  const [planFeedback, setPlanFeedback] = useState("");
   const work = chat?.workflow;
   const folderProject = gitState === "none" || gitState === "unborn";
   const parallelWriters = parallel && !folderProject;
   const revision = work?.revisions.at(-1);
+  const revisionKey = revision && JSON.stringify(revision);
+  const needsCheckout = !work?.direct && (!chat?.checkout || work?.replaceCheckout);
+  const shownCheckout = needsCheckout && checkoutReview?.revision === revisionKey
+    ? checkoutReview?.checkout : undefined;
   const agent = work?.agents.find((item) => item.id === agentId);
+  const pendingQuestion = chat?.messages.find((message) =>
+    message.question?.status === "waiting" && message.agentId &&
+    work?.agents.some((workflowAgent) => workflowAgent.id === message.agentId)
+  );
   const approval = chat?.approvals?.find((item) =>
     item.id === work?.checkApprovalId
   );
@@ -73,29 +86,50 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
     ))
     .filter((entry) => entry !== undefined);
   const api = window.workstation;
+  const show = (section: WorkflowSection) => !sections || sections.includes(section);
+  const showingPlanReview = show("plan") && revision && work?.stage === "plan_review";
+  const postedChecks = new Set(embedded ? chat?.messages.flatMap(({ workflow }) =>
+    workflow?.kind === "check" ? [workflow.index] : []) : []);
 
-  async function act(operation: () => Promise<WorkspaceState | void>) {
+  async function act(
+    operation: () => Promise<WorkspaceState | void>,
+    action: NonNullable<typeof pendingAction> = "other",
+  ) {
     setError("");
-    setBusy(true);
+    setPendingAction(action);
     try {
       const state = await operation();
       if (state) onState(state);
+      return true;
     } catch (error) {
       setError(error instanceof Error ? error.message : String(error));
+      return false;
     } finally {
-      setBusy(false);
+      setPendingAction(undefined);
     }
   }
 
+  async function approvePlan(selection?: CheckoutSelection) {
+    if (!chat || !revisionKey) return;
+    const result = await api.approveWorkflowPlan(chat.id, revisionKey, selection);
+    if (result.kind === "checkout_review_required") {
+      setRequestingChanges(false);
+      setCheckoutReview({ revision: revisionKey, checkout: result.checkout });
+    } else {
+      onState(result.state);
+    }
+  }
+
+  if (chat && agent) return <WorkflowAgentActivityPane chat={chat} agent={agent} onBack={onBack} onState={onState} />;
   return (
     <section className={embedded ? "chat-workflow" : "activity-view pane-view"} aria-label="Feature workflow">
       {!embedded && <div className="file-view-header">
         <button className="back-button" onClick={onBack}>← Main chat</button>
         <span className="agent-view-divider" />
-        <strong>{agent ? roleLabel(agent.role) : "Feature workflow"}</strong>
+        <strong>Feature workflow</strong>
       </div>}
       <div className="activity-list workflow-content">
-        {error && <p role="alert">{error}</p>}
+        {error && !showingPlanReview && <p role="alert">{error}</p>}
         {!chat && <p>Create a chat first.</p>}
         {chat && !chat.checkout && !work && !(folderProject && chat.projectId) && (
           <p>
@@ -242,60 +276,11 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
             </button>
           </form>
         )}
-        {agent && (
-          <article className="activity-event">
-            <strong>{agent.task}</strong>
-            <span>{agent.status}</span>
-            {agent.transcript.map((message, index) => (
-              <p key={index}>{message}</p>
-            ))}
-            {chat?.tasks.filter((task) =>
-              agent.taskId
-                ? task.id === agent.taskId
-                : task.owner === agent.role
-            ).map((task) => (
-              <div className="task-details" key={task.id}>
-                <p>{task.title} · {task.status}</p>
-                {task.checkout && (
-                  <>
-                    <p>
-                      Branch <code>{task.checkout.branch}</code>
-                    </p>
-                    <p>
-                      Worktree <code>{task.checkout.path}</code>
-                    </p>
-                  </>
-                )}
-                {task.ownedFiles && (
-                  <p>Owned files {task.ownedFiles.join(", ")}</p>
-                )}
-                {task.integration && (
-                  <p>
-                    Integration {task.integration.state}
-                    {task.integration.detail
-                      ? ` · ${task.integration.detail}`
-                      : ""}
-                  </p>
-                )}
-                {task.integration?.files && (
-                  <p>Changed files {task.integration.files.join(", ")}</p>
-                )}
-                {task.integration?.conflicts?.length
-                  ? (
-                    <p role="alert">
-                      Conflicts {task.integration.conflicts.join(", ")}
-                    </p>
-                  )
-                  : null}
-              </div>
-            ))}
-          </article>
-        )}
-        {chat && work && !agent && (
+        {chat && work && (
           <>
             {!embedded && <h2>{work.request.intent}</h2>}
-            <p role="status">{work.stage.replaceAll("_", " ")}</p>
-            {["planning", "execution", "integration", "review"].includes(
+            {show("status") && !embedded && <p role="status">{work.stage.replaceAll("_", " ")}</p>}
+            {show("status") && !embedded && ["planning", "execution", "integration", "review"].includes(
               work.stage,
             ) &&
               (
@@ -307,16 +292,22 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                   Stop workflow
                 </button>
               )}
-            {work.detail && <p role="alert">{work.detail}</p>}
-            {revision && (
-              <article className="activity-event">
-                <strong>Plan</strong>
-                <p>{revision.note}</p>
-                <ul>
-                  {revision.criteria.map((criterion) => (
-                    <li key={criterion}>{criterion}</li>
-                  ))}
-                </ul>
+            {show("status") && work.detail && <p role="alert">{work.detail}</p>}
+            {show("plan") && revision && (
+              <article className="paper-workflow-card">
+                <div className="paper-chat-card-heading">
+                  <strong>Proposed plan</strong>
+                  <ChatStatus>Revision {work.revisions.length}</ChatStatus>
+                </div>
+                <p><AssistantProse text={revision.note} /></p>
+                {revision.criteria[0] && revision.criteria[0] !== revision.note && <p><AssistantProse text={revision.criteria[0]} /></p>}
+                <details className="paper-plan-scope">
+                  <summary>{revision.criteria.length > 1 ? "Scope and more acceptance criteria" : "View scope"}</summary>
+                  {revision.criteria.length > 1 && (
+                    <ul>
+                      {revision.criteria.slice(1).map((criterion) => <li key={criterion}><AssistantProse text={criterion} /></li>)}
+                    </ul>
+                  )}
                 <p>Editable files {work.request.files.join(", ")}</p>
                 {work.direct && (
                   <p>Approval applies changes directly in <code>{work.direct.root}</code>.</p>
@@ -346,51 +337,81 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                     </ul>
                   </>
                 )}
-                {work.stage === "plan_review" && (
-                  <div className="checkout-actions">
-                  <button
-                    className="live-primary-button"
-                    disabled={!canApprove}
-                    onClick={() =>
-                      void act(() =>
-                        api.approveWorkflowPlan(
-                          chat.id,
-                          JSON.stringify(revision),
-                        )
-                      )}
-                  >
-                    {work.direct
-                      ? "Approve edits in project folder"
-                      : chat.checkout ? "Approve plan" : "Approve plan and create worktree"}
-                  </button>
-                  {!chat.checkout && !work.direct && <button
-                    className="back-button"
-                    disabled={!canApprove}
-                    onClick={() => setShowCheckoutReview((open) => !open)}
-                    aria-expanded={showCheckoutReview}
-                  >
-                    Review local changes
-                  </button>}
-                  {chat.tasks.length === 0 && <button
-                    className="back-button"
-                    disabled={!canApprove}
-                    onClick={() => void act(() => api.declineWorkflowPlan(chat.id))}
-                  >
-                    Decline plan
-                  </button>}
+                </details>
+                {work.stage === "plan_review" && !shownCheckout && (
+                  <div className="paper-chat-actions">
+                    <button
+                      ref={approveButton}
+                      type="button"
+                      className="paper-chat-button"
+                      data-tone="primary"
+                      disabled={!canApprove}
+                      onClick={() => void act(() => approvePlan(), "approve")}
+                    >
+                      {pendingAction === "approve" ? "Checking approval…" : "Approve plan"}
+                    </button>
+                    <button type="button" className="paper-chat-button" disabled={!canApprove}
+                      aria-expanded={requestingChanges}
+                      onClick={() => setRequestingChanges((value) => !value)}>
+                      Request changes
+                    </button>
+                    {needsCheckout && <button
+                      type="button"
+                      className="paper-chat-button"
+                      disabled={!canApprove}
+                      onClick={() => void act(async () => {
+                        const checkout = await api.previewCheckout(chat.id);
+                        setRequestingChanges(false);
+                        setCheckoutReview({ revision: JSON.stringify(revision), checkout });
+                      }, "checkout")}
+                    >
+                      {pendingAction === "checkout" ? "Checking local changes…" : "Review local changes"}
+                    </button>}
+                    {chat.tasks.length === 0 && <button
+                      type="button"
+                      className="paper-chat-button"
+                      data-tone="danger"
+                      disabled={!canApprove}
+                      onClick={() => void act(() => api.declineWorkflowPlan(chat.id))}
+                    >
+                      Decline
+                    </button>}
                   </div>
+                )}
+                {work.stage === "plan_review" && error && <p className="workflow-plan-error" role="alert">{error}</p>}
+                {work.stage === "plan_review" && !shownCheckout && requestingChanges && (
+                  <form className="workflow-form paper-plan-feedback" onSubmit={(event) => {
+                    event.preventDefault();
+                    void act(async () => {
+                      const state = await api.requestPlanChanges(chat.id, JSON.stringify(revision), planFeedback);
+                      setPlanFeedback("");
+                      setRequestingChanges(false);
+                      return state;
+                    });
+                  }}>
+                    <label>What should change?
+                      <textarea autoFocus value={planFeedback} maxLength={4000} required
+                        onChange={(event) => setPlanFeedback(event.target.value)} />
+                    </label>
+                    <button type="submit" className="paper-chat-button" data-tone="primary"
+                      disabled={!canApprove || !planFeedback.trim()}>Send requested changes</button>
+                  </form>
+                )}
+                {work.stage === "plan_review" && shownCheckout && (
+                  <CheckoutPane
+                    chat={chat}
+                    initialReview={shownCheckout}
+                    onState={onState}
+                    onBack={() => {
+                      setCheckoutReview(undefined);
+                      requestAnimationFrame(() => approveButton.current?.focus());
+                    }}
+                    approvePlan={approvePlan}
+                  />
                 )}
               </article>
             )}
-            {showCheckoutReview && work.stage === "plan_review" && !chat.checkout && !work.direct && revision && (
-              <CheckoutPane
-                chat={chat}
-                onState={onState}
-                onBack={() => setShowCheckoutReview(false)}
-                approvePlan={(selection) => api.approveWorkflowPlan(chat.id, JSON.stringify(revision), selection)}
-              />
-            )}
-            {work.request.parallel &&
+            {show("status") && work.request.parallel &&
               ["plan_review", "execution", "integration", "blocked"].includes(
                 work.stage,
               ) && (
@@ -420,21 +441,21 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                 </button>
               </details>
             )}
-            {work.review && (
+            {show("review") && work.review && (
               <article className="activity-event">
                 <strong>Independent review</strong>
                 <code>{work.review.commit}</code>
-                <p>{work.review.summary}</p>
+                <p><AssistantProse text={work.review.summary} /></p>
                 {work.review.blocking.length > 0 && (
                   <ul>
                     {work.review.blocking.map((finding) => (
-                      <li key={finding}>{finding}</li>
+                      <li key={finding}><AssistantProse text={finding} /></li>
                     ))}
                   </ul>
                 )}
               </article>
             )}
-            {work.changedFiles.length > 0 && (
+            {show("verification") && (!embedded || show("review")) && work.changedFiles.length > 0 && (
               <div className="workflow-diff">
                 <button
                   className="back-button"
@@ -451,26 +472,18 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                 {shownDiff && <pre className="snapshot-contents">{shownDiff}</pre>}
               </div>
             )}
-            {approval && (approval.status === "pending" ? (
-              <Confirmation
-                key={`${approval.id}:${error}`}
-                title="Run local verification"
-                description={
-                  <>
-                    Revision <code>{approval.scope.commit}</code>
-                    <br />Folder <code>{approval.scope.target}</code>
-                  </>
-                }
-                command={JSON.stringify(approval.scope.command)}
-                onApprove={() =>
-                  void act(() =>
-                    api.decideWorkflowCheck(chat.id, approval.id, true)
-                  )}
-                onDeny={() =>
-                  void act(() =>
-                    api.decideWorkflowCheck(chat.id, approval.id, false)
-                  )}
-              />
+            {show("local") && approval && (approval.status === "pending" && checking ? (
+              <article className="paper-workflow-card paper-local-approval" aria-label="Permission request">
+                <div className="paper-chat-card-heading"><strong>Run the local test?</strong><ChatStatus tone="warning">Approval needed</ChatStatus></div>
+                <p className="paper-chat-muted" title={approval.scope.target}>{approval.scope.commit && <>Revision {approval.scope.commit.slice(0, 7)} · </>}{approval.scope.target.split("/").at(-1)}</p>
+                <pre className="paper-chat-command">{approval.scope.command.map((arg) => /\s/.test(arg) ? JSON.stringify(arg) : arg).join(" ")}</pre>
+                <div className="paper-chat-actions">
+                  <button type="button" className="paper-chat-button" data-tone="primary" disabled={busy}
+                    onClick={() => void act(() => api.decideWorkflowCheck(chat.id, approval.id, true))}>Approve and run</button>
+                  <button type="button" className="paper-chat-button" data-tone="danger" disabled={busy}
+                    onClick={() => void act(() => api.decideWorkflowCheck(chat.id, approval.id, false))}>Deny</button>
+                </div>
+              </article>
             ) : (
               <details className="workflow-approval">
                 <summary>Local verification approval · {approval.status}</summary>
@@ -479,7 +492,7 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                 <p>Folder <code>{approval.scope.target}</code></p>
               </details>
             ))}
-            {checking && work.request.checkFile && approval?.status !== "pending" &&
+            {show("local") && checking && work.request.checkFile && approval?.status !== "pending" &&
               recentLocalCheck?.status !== "passed" &&
               recentLocalCheck?.status !== "waived" && (
               <button
@@ -491,41 +504,36 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                 Review local test command
               </button>
             )}
-            {checking && work.request.previewFile && (
+            {show("verification") && checking && work.request.previewFile && (
               <form
-                className="workflow-form"
+                className="workflow-form paper-workflow-card paper-browser-card"
                 onSubmit={(event) => event.preventDefault()}
               >
-                <strong>Browser verification</strong>
+                <div className="paper-chat-card-heading">
+                <strong>Verify in the browser</strong>
                 <button
                   type="button"
-                  className="live-primary-button"
+                  className="paper-chat-button"
+                  data-tone="primary"
                   onClick={() =>
                     void act(() => api.openWorkflowPreview(chat.id))}
                 >
                   Open web preview
                 </button>
+                </div>
+                <p className="paper-chat-muted">Revision {reviewCommit?.slice(0, 7)} · {work.request.previewFile}</p>
+                {revision?.criteria[0] && <p><AssistantProse text={revision.criteria[0]} /></p>}
                 <label>
                   What did you observe?<textarea
                     value={evidence}
                     onChange={(event) => setEvidence(event.target.value)}
                   />
                 </label>
-                <div className="checkout-actions">
+                <div className="paper-chat-actions">
                   <button
                     type="button"
-                    className="live-primary-button"
-                    disabled={busy || !evidence.trim()}
-                    onClick={() =>
-                      void act(() =>
-                        api.recordBrowserCheck(chat.id, true, evidence)
-                      )}
-                  >
-                    Record pass
-                  </button>
-                  <button
-                    type="button"
-                    className="back-button"
+                    className="paper-chat-button"
+                    data-tone="danger"
                     disabled={busy || !evidence.trim()}
                     onClick={() =>
                       void act(() =>
@@ -534,10 +542,22 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                   >
                     Record failure
                   </button>
+                  <button
+                    type="button"
+                    className="paper-chat-button"
+                    data-tone="primary"
+                    disabled={busy || !evidence.trim()}
+                    onClick={() =>
+                      void act(() =>
+                        api.recordBrowserCheck(chat.id, true, evidence)
+                      )}
+                  >
+                    Record pass
+                  </button>
                 </div>
               </form>
             )}
-            {work.checks.map((check, index) => (
+            {show("checks") && work.checks.map((check, index) => !postedChecks.has(index) && (
               <article
                 className="activity-event workflow-check"
                 id={`workflow-check-${index}`}
@@ -550,7 +570,7 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                 <pre className="snapshot-contents">{check.evidence}</pre>
               </article>
             ))}
-            {work.stage === "blocked" && (
+            {show("status") && work.stage === "blocked" && (
               <button
                 className="live-primary-button"
                 disabled={busy}
@@ -559,11 +579,13 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                 {work.direct && revision
                   ? "Review fix plan"
                   : chat.checkout || work.direct
-                    ? (revision ? "Create fix task" : "Retry planning")
+                    ? (revision
+                      ? (work.review || work.checks.length ? "Create fix task" : "Retry implementation")
+                      : "Retry planning")
                     : "Return to plan approval"}
               </button>
             )}
-            {checking && !finished && (
+            {show("verification") && checking && !finished && (
               <details className="workflow-waiver">
                 <summary>Waive a specific check</summary>
                 <form
@@ -598,7 +620,7 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                 </form>
               </details>
             )}
-            {work.report && (
+            {show("report") && work.report && (
               <article className="activity-event">
                 <strong>Final report</strong>
                 <pre className="snapshot-contents">{work.report}</pre>
@@ -621,28 +643,22 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
             )}
           </>
         )}
-        {!embedded && chat && work?.question &&
-          (!agent || agent.id === work.question.agentId) && (
+        {!embedded && chat && pendingQuestion && (
           <form
             className="workflow-form"
             onSubmit={(event) => {
               event.preventDefault();
-              if (work.question) {
-                void act(async () => {
-                  await api.answerWorkflow(chat.id, work.question!.id, answer);
-                  setAnswer("");
-                });
-              }
+              void act(async () => {
+                await api.answerWorkflow(chat.id, pendingQuestion.id, answer);
+                setAnswer("");
+              });
             }}
           >
             <strong>
-              {roleLabel(
-                work.agents.find((item) => item.id === work.question?.agentId)
-                  ?.role ?? "orchestrator",
-              )} asks
+              {roleLabel(pendingQuestion.question?.speaker ?? "orchestrator")} asks
             </strong>
             <label>
-              {work.question.text}
+              <AssistantProse text={pendingQuestion.text} />
               <textarea
                 required
                 value={answer}

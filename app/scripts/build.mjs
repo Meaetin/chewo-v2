@@ -18,11 +18,15 @@ await Promise.all([
 
 const componentsSource = path.join(src, 'components.css');
 const components = await postcss([tailwindcss()]).process(await readFile(componentsSource, 'utf8'), { from: componentsSource });
-const styles = await Promise.all(['workstation.css', 'theme.css', 'scenarios.css', 'desktop.css'].map(name => readFile(path.join(src, 'styles', name), 'utf8')));
+const styles = await Promise.all(['workstation.css', 'theme.css', 'scenarios.css', 'desktop.css', 'paper-chat.css', 'composer.css'].map(name => readFile(path.join(src, 'styles', name), 'utf8')));
 const terminalStyles = await readFile(path.join(root, 'node_modules/@xterm/xterm/css/xterm.css'), 'utf8');
 await writeFile(path.join(dist, 'renderer.css'), `${terminalStyles}\n${styles[0]}\n${components.css}\n${styles.slice(1).join('\n')}\n`);
 await writeFile(path.join(dist, 'index.html'), await readFile(path.join(root, 'index.html')));
-const roles = ['orchestrator', 'product-ux', 'web', 'reviewer', 'backend'];
+const fonts = path.join(dist, 'fonts');
+await mkdir(fonts, { recursive: true });
+await Promise.all(['InterVariable.woff2', 'Inter-LICENSE.txt', 'IBMPlexMono-Regular.woff2', 'IBM-Plex-LICENSE.txt']
+  .map(name => copyFile(path.join(root, 'assets', 'fonts', name), path.join(fonts, name))));
+const roles = ['orchestrator', 'product-ux', 'web', 'reviewer', 'backend', 'qa'];
 await mkdir(path.join(dist, 'roles'), { recursive: true });
 await Promise.all(roles.map(role => copyFile(path.join(root, '..', 'agents', role, 'AGENTS.md'), path.join(dist, 'roles', `${role}.md`))));
 process.stdout.write('Built Agent Workstation desktop shell.\n');

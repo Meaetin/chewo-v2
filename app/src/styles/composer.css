@@ -349,3 +349,92 @@
   .paper-composer .composer-toolbar-divider { display: none; }
   .paper-composer .composer-submit { min-width: 68px; }
 }
+
+#workstation :is(h1, h2, .new-chat-heading, .new-chat-title):has(~ .new-chat-prompt.paper-composer) {
+  font-size: 16px;
+}
+
+.paper-composer:is(.new-chat-prompt, :has(.paper-composer-provider-trigger)),
+#workstation .paper-composer[data-slot="prompt-input"]:is(.new-chat-prompt, :has(.paper-composer-provider-trigger)) {
+  --main-composer-label-size: 11.2px;
+  --main-composer-radius: 24px;
+  gap: 6px;
+  padding: 8px 11px;
+  border-radius: var(--main-composer-radius);
+  border-color: color-mix(in srgb, var(--composer-rule) 65%, var(--composer-field));
+}
+
+.paper-composer:is(.new-chat-prompt, :has(.paper-composer-provider-trigger))[data-over],
+#workstation .paper-composer[data-slot="prompt-input"]:is(.new-chat-prompt, :has(.paper-composer-provider-trigger))[data-over] {
+  border-color: var(--composer-selected-border);
+}
+
+.paper-composer:is(.new-chat-prompt, :has(.paper-composer-provider-trigger)) {
+  > [data-slot="prompt-sweep"] { border-radius: var(--main-composer-radius) var(--main-composer-radius) 0 0; }
+
+  .composer-message-input { font-size: calc(var(--paper-message-size, 15px) * 0.8); }
+  .composer-command-hint { font-size: 10.4px; }
+  .composer-attachment-name { font-size: 11.2px; }
+  .composer-attachment-details small { font-size: 9.6px; }
+
+  .composer-toolbar {
+    align-items: center;
+    gap: 4px 8px;
+    padding-top: 0;
+    border-top: 0;
+  }
+
+  :is(.composer-toolbar-controls, .composer-toolbar-actions) { gap: 4px; }
+  .composer-toolbar-controls { max-width: 100%; }
+  .composer-toolbar-actions { flex-wrap: wrap; max-width: 100%; justify-content: flex-end; }
+  .composer-toolbar-divider { display: none; }
+
+  :is(.composer-attach, .paper-composer-control, .composer-command-trigger, .composer-mention-trigger, .composer-submit, .composer-toolbar select) {
+    font-size: var(--main-composer-label-size);
+    border-radius: 999px;
+  }
+
+  :is(.composer-attach, .paper-composer-control, .composer-command-trigger, .composer-mention-trigger, .composer-toolbar select) {
+    border-color: transparent;
+    background-color: transparent;
+  }
+
+  .composer-toolbar select { font-size: 9.6px; max-width: 100%; }
+  .composer-toolbar select option { background: var(--composer-popover); color: var(--composer-text); }
+  .paper-composer-control { max-width: min(200px, 100%); gap: 4px; padding-inline: 7px; }
+  .paper-composer-control > svg { color: var(--composer-muted); }
+
+  .composer-attach {
+    width: 35px;
+    padding: 0;
+    gap: 0;
+    font-size: 0;
+  }
+
+  .composer-attach > span { font-size: 0; }
+  .composer-attach > svg { width: 18px; height: 18px; }
+  :is(.composer-command-trigger, .composer-mention-trigger) { font-size: 12.8px; }
+  .composer-submit:disabled { border-color: transparent; }
+  .paper-composer-usage-button { border-radius: 50%; }
+
+  .paper-composer-model-effort {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    max-width: 100%;
+  }
+
+  .paper-composer-model-effort > .paper-composer-control:first-child { flex: 0 1 auto; }
+  .paper-composer-effort-trigger { color: var(--composer-muted); font-weight: 500; }
+
+  :is(.composer-attach, .paper-composer-control, .composer-command-trigger, .composer-mention-trigger, .composer-toolbar select):not(:disabled):is(:hover, [aria-expanded="true"]) {
+    border-color: transparent;
+    background-color: color-mix(in srgb, var(--composer-text) 8%, var(--composer-field));
+  }
+}
+
+@container (max-width: 570px) {
+  .paper-composer:is(.new-chat-prompt, :has(.paper-composer-provider-trigger)) :is(.paper-composer-control, .composer-submit) {
+    --main-composer-label-size: 10.4px;
+  }
+}

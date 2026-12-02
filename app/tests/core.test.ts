@@ -15,8 +15,27 @@ import { promisify } from "node:util";
 import { listProjectFiles, readProjectFile } from "../electron/project-files";
 import { StateStore } from "../electron/storage";
 import { WorkspaceService } from "../electron/workspace";
+import { assistantProse } from "../src/assistant-prose";
+import "./codex-controls.test";
+import "./project-chat.test";
+import "./specialist-questions.test";
+import "./workflow-stop.test";
 
 const execFileAsync = promisify(execFile);
+
+test("assistant prose formats Markdown bold while preserving literal and code asterisks", () => {
+  assert.deepEqual(assistantProse("Use the **icon rail only**."), [
+    { text: "Use the ", bold: false },
+    { text: "icon rail only", bold: true },
+    { text: ".", bold: false },
+  ]);
+  assert.deepEqual(assistantProse("Type \\*\\*literal\\*\\*, `**code**`, or 2 * 3.\n\n```md\n**sample**\n```"), [
+    { text: "Type **literal**, `**code**`, or 2 * 3.\n\n```md\n**sample**\n```", bold: false },
+  ]);
+  assert.deepEqual(assistantProse("The **draft is incomplete"), [
+    { text: "The **draft is incomplete", bold: false },
+  ]);
+});
 
 test("adding a project preserves plain folders and detects existing Git status", async () => {
   const temp = await mkdtemp(path.join(os.tmpdir(), "aw-project-picker-"));
@@ -182,6 +201,52 @@ test("file browsing refreshes external edits and rejects escapes, secrets, and s
     );
   } finally {
     await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("the Files tree decorates working tree changes and rolls them up to folders", async () => {
+  const root = await mkdtemp(path.join(os.tmpdir(), "aw-file-status-"));
+  const { git } = await import("../electron/git");
+  try {
+    await git(root, "init", "-q");
+    await mkdir(path.join(root, "app/electron"), { recursive: true });
+    await mkdir(path.join(root, "docs"));
+    await mkdir(path.join(root, "private"));
+    await writeFile(path.join(root, "app/electron/main.ts"), "original main\n");
+    await writeFile(path.join(root, "app/old name.ts"), "original name\n");
+    await writeFile(path.join(root, "docs/obsolete.md"), "obsolete\n");
+    await writeFile(path.join(root, "docs/current.md"), "current\n");
+    await git(root, "add", ".");
+    await git(root, "-c", "user.name=Fixture", "-c", "user.email=fixture@localhost",
+      "commit", "-qm", "Base");
+    await writeFile(path.join(root, "app/electron/main.ts"), "updated main\n");
+    await writeFile(path.join(root, "app/electron/new.ts"), "untracked\n");
+    await writeFile(path.join(root, "app/added.ts"), "staged\n");
+    await git(root, "add", "app/added.ts");
+    await git(root, "mv", "app/old name.ts", "app/new name.ts");
+    await rm(path.join(root, "docs/obsolete.md"));
+    await writeFile(path.join(root, "private/.env"), "excluded\n");
+
+    const { tree } = await listProjectFiles(root, { includeGitStatus: true });
+    const app = tree.find((file) => file.name === "app")!;
+    const electron = app.children?.find((file) => file.name === "electron")!;
+    assert.equal(app.status, "mixed");
+    assert.equal(electron.status, "mixed");
+    assert.deepEqual(electron.children, [
+      { name: "main.ts", status: "modified" },
+      { name: "new.ts", status: "untracked" },
+    ]);
+    assert.equal(app.children?.find((file) => file.name === "new name.ts")?.status, "renamed");
+    assert.equal(app.children?.find((file) => file.name === "added.ts")?.status, "added");
+    assert.equal(tree.find((file) => file.name === "docs")?.status, "deleted");
+    assert.deepEqual(tree.find((file) => file.name === "private"), { name: "private", children: [] });
+    assert.equal((await listProjectFiles(root)).tree.find((file) => file.name === "app")?.status, undefined);
+
+    await git(root, "config", "filter.fixture.clean", "false");
+    assert.equal((await listProjectFiles(root, { includeGitStatus: true })).tree
+      .find((file) => file.name === "app")?.status, undefined);
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 
@@ -382,25 +447,18 @@ test("approval denial blocks side effects and revised scopes require a fresh dec
 
 test("Codex events map only visible messages, progress, and terminal outcomes", async () => {
   const { normalizeProviderEvent } = await import("../electron/codex");
-  const fixture = JSON.parse(
-    await readFile(
-      path.resolve("..", "phase0/results/codex-basic.json"),
-      "utf8",
-    ),
-  );
-  const events = fixture.events.map((
-    entry: { method: string; status?: string; itemType?: string },
-  ) =>
-    normalizeProviderEvent(entry.method, {
-      turn: { status: entry.status },
-      item: { type: entry.itemType, text: "Fixture response" },
-      delta: "Fixture",
-    })
-  ).filter(Boolean);
-  assert.ok(events.some((event: { kind: string }) => event.kind === "message"));
-  assert.ok(
-    events.some((event: { kind: string }) => event.kind === "finished"),
-  );
+  const notifications = [
+    ["turn/started", { turn: { id: "test-turn", status: "inProgress" } }],
+    ["item/agentMessage/delta", { delta: "Fixture" }],
+    ["item/completed", { item: { type: "agentMessage", text: "Fixture response" } }],
+    ["turn/completed", { turn: { id: "test-turn", status: "completed" } }],
+  ] as const;
+  assert.deepEqual(notifications.map(([method, params]) => normalizeProviderEvent(method, params)), [
+    { kind: "progress", detail: "Codex started responding" },
+    { kind: "delta", text: "Fixture" },
+    { kind: "message", text: "Fixture response" },
+    { kind: "finished", status: "completed" },
+  ]);
   assert.equal(
     normalizeProviderEvent("item/reasoning/textDelta", {
       delta: "private reasoning",
@@ -464,6 +522,121 @@ test("a projectless chat sends normally and keeps a closed question in its trans
     await assert.rejects(workspace.configureNewChat(id, null, "auto"), /before starting/);
   } finally {
     await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("attachment text is validated and the manager retries its own message with the same files", async () => {
+  const { ConversationService } = await import("../electron/conversations");
+  const temp = await mkdtemp(path.join(os.tmpdir(), "aw-chat-attachments-"));
+  try {
+    const filename = path.join(temp, "state.json");
+    const store = new StateStore(filename);
+    await store.load();
+    const workspace = new WorkspaceService(store);
+    const id = (await workspace.createSession(null)).activeSessionId!;
+    const prompts: string[] = [];
+    const service = new ConversationService(store, {
+      status: async () => ({ ready: true, detail: "Fixture provider" }),
+      async run(input) {
+        prompts.push(input.prompt);
+        return prompts.length === 1 ? "failed" : "completed";
+      },
+    }, () => {});
+    await assert.rejects(service.send(id, "Read this", [{ name: "../notes.md", text: "Hidden" }]), /attachment name/i);
+    await assert.rejects(service.send(id, "Read this", [{ name: "image.svg", text: "<svg/>" }]), /text file/i);
+    await assert.rejects(service.send(id, "Read this", [{ name: "notes.md", text: "Bearer 123456789012" }]), /credential/i);
+    await assert.rejects(service.send(id, "Read this", [{ name: "notes.md", text: "x".repeat(17_000) }]), /16 KB/i);
+    assert.equal(store.snapshot().sessions[0]!.messages.length, 0);
+    const files = [{ name: "notes.md", text: "Keyboard activation still needs a check." }];
+    await service.send(id, "Read this", files);
+    await service.wait(id);
+    await store.update((state) => {
+      state.sessions[0]!.messages.push({
+        id: "specialist-message", role: "user", text: "Can you inspect this?",
+        recipientId: "specialist", createdAt: new Date().toISOString(),
+      });
+    });
+    await service.retry(id);
+    await service.wait(id);
+    assert.equal(prompts.length, 2);
+    assert.ok(prompts.every((prompt) => prompt.includes("Read this") && prompt.includes(files[0]!.text)));
+    const reopened = await new StateStore(filename).load();
+    assert.deepEqual(reopened.sessions[0]!.messages[0]!.attachments, files);
+    assert.equal(reopened.sessions[0]!.messages[0]!.text, "Read this");
+    assert.equal(reopened.sessions[0]!.messages.filter((message) => message.role === "user").length, 2);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("pasted PNGs reach Codex as images and retry from the saved attachment", async () => {
+  const { ConversationService } = await import("../electron/conversations");
+  const temp = await mkdtemp(path.join(os.tmpdir(), "aw-chat-image-"));
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aKSUAAAAASUVORK5CYII=";
+  const attachment = { kind: "image", name: "image.png", mimeType: "image/png", base64: png } as const;
+  try {
+    const filename = path.join(temp, "state.json");
+    const store = new StateStore(filename);
+    await store.load();
+    const id = (await new WorkspaceService(store).createSession(null)).activeSessionId!;
+    const turns: import("../electron/codex").ProviderRun[] = [];
+    const service = new ConversationService(store, {
+      status: async () => ({ ready: true, detail: "Fixture provider" }),
+      async run(input) {
+        turns.push(input);
+        return turns.length === 1 ? "failed" : "completed";
+      },
+    }, () => {});
+    await service.send(id, "Describe this screenshot", [attachment]);
+    await service.wait(id);
+    await service.retry(id);
+    await service.wait(id);
+    assert.deepEqual(turns.map(({ images }) => images), [
+      [{ mimeType: "image/png", base64: png }],
+      [{ mimeType: "image/png", base64: png }],
+    ]);
+    assert.ok(turns.every(({ prompt }) => prompt.includes("Describe this screenshot") && !prompt.includes(png)));
+    assert.deepEqual((await new StateStore(filename).load()).sessions[0]?.messages[0]?.attachments, [attachment]);
+    await assert.rejects(service.send(id, "Invalid", [{ ...attachment, base64: "SGVsbG8=" }]), /valid PNG/i);
+    await assert.rejects(service.send(id, "Wrong type", [{ ...attachment, name: "photo.jpg" }]), /file type/i);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("chat model and reasoning selections reach the provider and context appears after a sample", async () => {
+  const { ConversationService } = await import("../electron/conversations");
+  const temp = await mkdtemp(path.join(os.tmpdir(), "aw-chat-controls-"));
+  try {
+    const store = new StateStore(path.join(temp, "state.json"));
+    await store.load();
+    const id = (await new WorkspaceService(store).createSession(null)).activeSessionId!;
+    const selections: unknown[] = [];
+    const service = new ConversationService(store, {
+      status: async () => ({ ready: true, detail: "Fixture provider" }),
+      async run(input) {
+        selections.push({ model: input.model, effort: input.effort });
+        if (selections.length === 1) {
+          input.onEvent({ kind: "context", context: { usedTokens: 2_000, contextWindow: 16_000 } });
+        }
+        return "completed";
+      },
+    }, () => {});
+    const conversation = () => store.snapshot().sessions[0]!.conversation;
+    assert.equal(conversation()?.contextUsage, undefined);
+    await service.send(id, "Use the selected model", undefined, { model: "model-a", effort: "high" });
+    await service.wait(id);
+    assert.deepEqual(conversation()?.selection, { model: "model-a", effort: "high" });
+    assert.deepEqual(conversation()?.contextUsage, { usedTokens: 2_000, contextWindow: 16_000 });
+    await service.send(id, "Change the model", undefined, { model: "model-b" });
+    await service.wait(id);
+    assert.equal(conversation()?.contextUsage, undefined);
+    await service.send(id, "Keep the model");
+    await service.wait(id);
+    assert.deepEqual(selections, [{ model: "model-a", effort: "high" }, { model: "model-b", effort: undefined }, { model: "model-b", effort: undefined }]);
+    await assert.rejects(service.send(id, "Invalid", undefined, { effort: "high" }), /model/i);
+  } finally {
+    await rm(temp, { recursive: true, force: true });
   }
 });
 
@@ -604,7 +777,7 @@ test("project chat reads scoped files and creates a worktree only after plan and
   };
   const fixture = await createWorkflowFixture(provider);
   try {
-    const { store, service, original, worktrees } = fixture;
+    const { store, service, original } = fixture;
     const workspace = new WorkspaceService(store);
     const projectId = store.snapshot().activeProjectId!;
     const askId = (await workspace.createSession(null)).activeSessionId!;
@@ -629,14 +802,21 @@ test("project chat reads scoped files and creates a worktree only after plan and
     const revision = JSON.stringify(chat().workflow!.revisions.at(-1));
     await assert.rejects(service.approve(id, "stale"), /plan changed/i);
     await writeFile(path.join(original, "notes.md"), "Local changes");
-    await assert.rejects(service.approve(id, revision), /uncommitted changes/);
+    const outcome = await service.approve(id, revision);
+    assert.equal(outcome.kind, "checkout_review_required");
+    assert.equal(outcome.checkout.preview.dirty, true);
+    assert.deepEqual(outcome.checkout.preview.files.map(({ path }) => path), ["notes.md"]);
+    assert.equal(chat().workflow?.stage, "plan_review");
+    assert.ok(!chat().messages.some(({ workflow }) => workflow?.kind === "plan_approved"));
     assert.equal(chat().checkout, undefined);
-    const preview = await worktrees.preview(id);
-    await service.approve(id, revision, { id: preview.id, choice: "commit", files: [] });
+    assert.equal(await git(original, "worktree", "list", "--porcelain"), branches);
+    const approval = await service.approve(id, revision, { id: outcome.checkout.id, choice: "commit", files: [] });
+    assert.equal(approval.kind, "approved");
     await service.wait(id);
     assert.equal(chat().workflow?.stage, "verification", chat().workflow?.detail ?? "");
     assert.ok(chat().checkout);
     assert.equal(await readFile(path.join(chat().checkout!.path, "button.mjs"), "utf8"), finishedSource);
+    await assert.rejects(readFile(path.join(chat().checkout!.path, "notes.md")), { code: "ENOENT" });
     assert.equal(await readFile(path.join(original, "button.mjs"), "utf8"), buttonSource);
     assert.equal(await readFile(path.join(original, "notes.md"), "utf8"), "Local changes");
     assert.equal(chat().workflow?.checks.length, 0);
@@ -829,7 +1009,7 @@ test("a failed local check and a blocking review prevent completion; a fix start
   }
 });
 
-test("workflow recovery preserves assigned worktrees and clears an interrupted question", async () => {
+test("workflow recovery preserves assigned worktrees and closes interrupted questions", async () => {
   const { createWorkflowFixture, fixtureRequest } = await import(
     "./workflow-fixture"
   );
@@ -839,13 +1019,13 @@ test("workflow recovery preserves assigned worktrees and clears an interrupted q
   });
   try {
     await fixture.store.update((state) => {
-      state.sessions[0]!.workflow = {
+      const chat = state.sessions[0]!;
+      chat.workflow = {
         request: fixtureRequest,
         stage: "execution",
         checks: [],
         revisions: [],
         changedFiles: [],
-        question: { id: "question", agentId: "web", text: "Which behavior?" },
         agents: [{
           id: "web",
           role: "web",
@@ -854,17 +1034,195 @@ test("workflow recovery preserves assigned worktrees and clears an interrupted q
           transcript: [],
         }],
       };
+      chat.messages.push(
+        {
+          id: "web-question",
+          role: "assistant",
+          text: "Which behavior?",
+          agentId: "web",
+          createdAt: new Date().toISOString(),
+          question: { status: "waiting", speaker: "web" },
+        },
+        {
+          id: "legacy-question",
+          role: "assistant",
+          text: "Which status?",
+          createdAt: new Date().toISOString(),
+          question: { status: "waiting", speaker: "backend" },
+        },
+      );
+      Object.assign(chat.workflow, {
+        question: { id: "legacy-question", agentId: "backend", text: "Which status?" },
+      });
     });
     const state = await new StateStore(fixture.filename).load();
     assert.equal(state.sessions[0]?.workflow?.stage, "blocked");
     assert.equal(state.sessions[0]?.workflow?.agents[0]?.status, "failed");
-    assert.equal(state.sessions[0]?.workflow?.question, undefined);
+    assert.equal("question" in state.sessions[0]!.workflow!, false);
+    assert.deepEqual(state.sessions[0]?.messages.slice(-2).map((message) =>
+      message.question?.status), ["closed", "closed"]);
     assert.equal(state.sessions[0]?.checkout?.path, fixture.worktree);
     assert.equal(
       state.sessions[0]?.audit.at(-1)?.action,
       "workflow_interrupted",
     );
   } finally {
+    await fixture.cleanup();
+  }
+});
+
+test("retrying an interrupted writer after reopening restores its plan, source, and original image", async () => {
+  const { ConversationService } = await import("../electron/conversations");
+  const { WorkflowService } = await import("../electron/workflows");
+  const { WorktreeService } = await import("../electron/worktrees");
+  const { buttonSource, createWorkflowFixture, finishedSource, waitUntil } = await import("./workflow-fixture");
+  const image = {
+    kind: "image" as const, name: "reference.png", mimeType: "image/png" as const,
+    base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aKSUAAAAASUVORK5CYII=",
+  };
+  const note = "Keep the existing button handler and only change its status label.";
+  const criteria = ["Activating Save displays Saved."];
+  type Run = import("../electron/codex").ProviderRun;
+  const writes: Pick<Run, "prompt" | "images">[] = [];
+  const provider: import("../electron/codex").ConversationProvider = {
+    status: async () => ({ ready: true, detail: "Fixture" }),
+    async run(input) {
+      if (input.tools) {
+        await input.tools.find((tool) => tool.name === "propose_project_change")!.invoke({
+          intent: "Update the Save button.", note, criteria, files: ["button.mjs"],
+        });
+        input.onEvent({ kind: "message", text: "Plan ready." });
+      } else if (input.instructions?.startsWith("# Web implementer")) {
+        await input.started("writer-thread", "writer-turn");
+        writes.push({ prompt: input.prompt, images: input.images });
+        if (writes.length === 1) {
+          await new Promise<void>((resolve) => input.signal.addEventListener("abort", () => resolve(), { once: true }));
+          return "cancelled";
+        }
+        input.onEvent({ kind: "message", text: JSON.stringify({
+          summary: "Updated the label.", files: [{ path: "button.mjs", content: finishedSource }],
+        }) });
+      } else {
+        input.onEvent({ kind: "message", text: JSON.stringify({ summary: "Reviewed.", blocking: [] }) });
+      }
+      return "completed";
+    },
+  };
+  const fixture = await createWorkflowFixture(provider);
+  try {
+    const { store, service, sessionId, roles } = fixture;
+    const conversations = new ConversationService(store, provider, () => {}, service);
+    await conversations.send(sessionId, "Update the Save button to match the reference.", [image]);
+    await conversations.wait(sessionId);
+    assert.equal(store.snapshot().sessions[0]?.workflow?.stage, "plan_review",
+      store.snapshot().sessions[0]?.conversation?.detail ?? "The plan was not saved.");
+    await service.approve(sessionId);
+    await waitUntil(() => writes.length === 1, 5_000);
+    const recovery = path.join(fixture.root, "recovery.json");
+    await writeFile(recovery, await readFile(fixture.filename));
+    await service.shutdown();
+    const reopened = new StateStore(recovery);
+    await reopened.load();
+    const restored = new WorkflowService(reopened, new WorktreeService(reopened, path.join(fixture.root, "retry-worktrees")),
+      provider, roles, () => {});
+    await restored.fix(sessionId);
+    await restored.wait(sessionId);
+    const chat = reopened.snapshot().sessions[0]!;
+    assert.equal(chat.workflow?.stage, "verification", chat.workflow?.detail ?? "The retry did not reach verification.");
+    assert.equal(writes.length, 2);
+    const retry = writes[1]!;
+    assert.ok(retry.prompt.includes(note), "The new writer did not receive the approved plan.");
+    assert.ok(retry.prompt.includes(criteria[0]!));
+    assert.ok(retry.prompt.includes(JSON.stringify(buttonSource)));
+    assert.ok(retry.prompt.includes("reference.png"));
+    assert.deepEqual(retry.images, [{ mimeType: image.mimeType, base64: image.base64 }]);
+    assert.deepEqual(writes[0]?.images, retry.images);
+    assert.equal(await readFile(path.join(chat.checkout!.path, "button.mjs"), "utf8"), finishedSource);
+  } finally {
+    await fixture.service.shutdown();
+    await fixture.cleanup();
+  }
+});
+
+test("workflows require untracked planned source and can recover an empty worktree from an older approval", async () => {
+  const { git } = await import("../electron/git");
+  const { createWorkflowFixture } = await import("./workflow-fixture");
+  const sourcePath = "writer-source.mjs";
+  const originalSource = 'export const label = "Ready";\n';
+  const updatedSource = 'export const label = "Saved";\n';
+  const note = "Change the label in the existing local source.";
+  const prompts: string[] = [];
+  const fixture = await createWorkflowFixture({
+    status: async () => ({ ready: true, detail: "Fixture" }),
+    async run(input) {
+      const writer = input.instructions?.startsWith("# Web implementer");
+      if (writer) prompts.push(input.prompt);
+      const result = writer
+        ? { summary: "Implementation.", files: prompts.length === 1 ? [] : [
+          { path: sourcePath, content: updatedSource },
+          { path: "new-file.mjs", content: "export {};\n" },
+        ] }
+        : { summary: "Reviewed.", blocking: [] };
+      input.onEvent({ kind: "message", text: JSON.stringify(result) });
+      return "completed";
+    },
+  });
+  try {
+    const { original, store, service } = fixture;
+    await writeFile(path.join(original, sourcePath), originalSource);
+    await Promise.all(Array.from({ length: 41 }, (_, index) =>
+      writeFile(path.join(original, `extra-${index}.txt`), "Unrelated local file")));
+    const workspace = new WorkspaceService(store);
+    const id = (await workspace.createSession(store.snapshot().activeProjectId!)).activeSessionId!;
+    const chat = () => store.snapshot().sessions.find((item) => item.id === id)!;
+    const head = (await git(original, "rev-parse", "HEAD")).trim();
+    await service.proposeFromChat(id, "Update the label", {
+      note, criteria: ["The label is Saved."], files: [sourcePath, "new-file.mjs"],
+    }, head);
+    const preview = await service.approve(id);
+    assert.equal(preview.kind, "checkout_review_required");
+    assert.deepEqual(preview.checkout.preview.requiredFiles, [sourcePath]);
+    assert.equal(preview.checkout.preview.files[0]?.path, sourcePath);
+    await assert.rejects(service.approve(id, undefined, {
+      id: preview.checkout.id, choice: "commit", files: [],
+    }), /Include the planned source files/);
+    await assert.rejects(service.approve(id, undefined, {
+      id: preview.checkout.id, choice: "snapshot", files: ["extra-0.txt"],
+    }), /Include the planned source files/);
+    assert.equal(chat().workflow?.stage, "plan_review");
+    assert.equal(chat().checkout, undefined);
+    assert.equal(prompts.length, 0);
+
+    // Exercise a saved plan approved with the last commit before source tracking existed.
+    await store.update((state) => {
+      delete state.sessions.find((item) => item.id === id)!.workflow!.sourceFiles;
+    });
+    const legacy = await service.approve(id);
+    assert.equal(legacy.kind, "checkout_review_required");
+    await service.approve(id, undefined, { id: legacy.checkout.id, choice: "commit", files: [] });
+    await service.wait(id);
+    assert.equal(chat().workflow?.stage, "blocked");
+    const previous = chat().checkout!;
+    assert.equal(previous.startCommit, head);
+
+    await service.fix(id);
+    assert.equal(chat().workflow?.stage, "plan_review");
+    assert.equal(chat().workflow?.revisions.at(-1)?.note, note);
+    assert.equal(prompts.length, 1);
+    const recovery = await service.approve(id);
+    assert.equal(recovery.kind, "checkout_review_required");
+    assert.deepEqual(recovery.checkout.preview.requiredFiles, [sourcePath]);
+    await service.approve(id, undefined, { id: recovery.checkout.id, choice: "snapshot", files: [sourcePath] });
+    await service.wait(id);
+    assert.equal(chat().workflow?.stage, "verification", chat().workflow?.detail ?? "The retry did not reach verification.");
+    assert.ok(prompts[1]?.includes(note));
+    assert.ok(prompts[1]?.includes(JSON.stringify(originalSource)));
+    assert.equal(await readFile(path.join(chat().checkout!.path, sourcePath), "utf8"), updatedSource);
+    assert.equal(await readFile(path.join(chat().checkout!.path, "new-file.mjs"), "utf8"), "export {};\n");
+    assert.equal(await readFile(path.join(original, sourcePath), "utf8"), originalSource);
+    assert.equal((await git(previous.path, "rev-parse", "HEAD")).trim(), head);
+  } finally {
+    await fixture.service.shutdown();
     await fixture.cleanup();
   }
 });
@@ -1055,6 +1413,351 @@ test("parallel assignments serialize colliding resources and verify combined beh
   }
 });
 
+test("mentioning a specialist starts one conversation and queues messages in order", async () => {
+  const { SpecialistChatService } = await import("../electron/specialist-chat");
+  const { waitUntil } = await import("./workflow-fixture");
+  const root = await mkdtemp(path.join(os.tmpdir(), "aw-specialist-chat-"));
+  const store = new StateStore(path.join(root, "workspace-state.json"));
+  await store.load();
+  const sessionId = (await new WorkspaceService(store).createSession(null)).activeSessionId!;
+  const prompts: { text: string; threadId?: string }[] = [];
+  let release!: () => void;
+  const firstReply = new Promise<void>((resolve) => { release = resolve; });
+  const specialists = new SpecialistChatService(store, {
+    status: async () => ({ ready: true, detail: "Fixture" }),
+    async run(input) {
+      prompts.push({ text: input.prompt, threadId: input.threadId });
+      await input.started("specialist-thread", `turn-${prompts.length}`);
+      if (prompts.length === 1) await firstReply;
+      input.onEvent({ kind: "message", text: `Reply to ${input.prompt}` });
+      return "completed";
+    },
+  }, { web: "Explain software changes." }, () => {});
+  const chat = () => store.snapshot().sessions[0]!;
+  try {
+    await specialists.send(sessionId, "web", "What would you recommend?");
+    await waitUntil(() => chat().messages[0]?.delivery?.status === "delivered");
+    await specialists.send(sessionId, "web", "What would you verify?");
+    assert.equal(chat().messages[1]?.delivery?.status, "queued");
+    assert.equal(chat().specialists?.length, 1);
+    release();
+    await waitUntil(() => chat().messages.some((message) => message.text === "Reply to What would you verify?"));
+    assert.deepEqual(prompts, [
+      { text: "What would you recommend?", threadId: undefined },
+      { text: "What would you verify?", threadId: "specialist-thread" },
+    ]);
+    assert.equal(chat().messages[1]?.delivery?.status, "delivered");
+    assert.equal(chat().messages.at(-1)?.agentId, chat().specialists?.[0]?.id);
+  } finally {
+    release();
+    await specialists.shutdown();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("stopping a specialist leaves other conversations and the stopped history intact", async () => {
+  const { SpecialistChatService } = await import("../electron/specialist-chat");
+  const { waitUntil } = await import("./workflow-fixture");
+  const root = await mkdtemp(path.join(os.tmpdir(), "aw-stop-specialist-"));
+  const store = new StateStore(path.join(root, "workspace-state.json"));
+  await store.load();
+  const sessionId = (await new WorkspaceService(store).createSession(null)).activeSessionId!;
+  const stopped = new Set<string>();
+  let finishReview!: () => void;
+  const review = new Promise<void>((resolve) => { finishReview = resolve; });
+  const specialists = new SpecialistChatService(store, {
+    status: async () => ({ ready: true, detail: "Fixture" }),
+    async run(input) {
+      const name = input.prompt;
+      await input.started(name, name + "-turn");
+      const cancelled = new Promise<"cancelled">((resolve) => {
+        const stop = () => { stopped.add(name); resolve("cancelled"); };
+        if (input.signal.aborted) stop();
+        else input.signal.addEventListener("abort", stop, { once: true });
+      });
+      if (name === "Engineer") return cancelled;
+      const status = await Promise.race([review.then(() => "completed" as const), cancelled]);
+      if (status === "completed") input.onEvent({ kind: "message", text: "Review completed." });
+      return status;
+    },
+  }, { web: "Engineer", reviewer: "Reviewer" }, () => {});
+  const chat = () => store.snapshot().sessions[0]!;
+  try {
+    await specialists.send(sessionId, "web", "Engineer");
+    await specialists.send(sessionId, "reviewer", "Reviewer");
+    await waitUntil(() => chat().messages.filter((message) => message.delivery?.status === "delivered").length === 2);
+    const engineer = chat().specialists!.find((agent) => agent.role === "web")!;
+    await specialists.stop(sessionId, engineer.id);
+    assert.deepEqual([...stopped], ["Engineer"]);
+    assert.equal(chat().specialists?.find((agent) => agent.id === engineer.id)?.status, "stopped");
+    assert.ok(chat().messages.some((message) => message.text === "Engineer"));
+    finishReview();
+    await waitUntil(() => chat().messages.some((message) => message.text === "Review completed."));
+  } finally {
+    finishReview();
+    await specialists.shutdown();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("a failed specialist turn does not strand the next queued message", async () => {
+  const { SpecialistChatService } = await import("../electron/specialist-chat");
+  const { waitUntil } = await import("./workflow-fixture");
+  const temp = await mkdtemp(path.join(os.tmpdir(), "aw-specialist-queue-failure-"));
+  try {
+    const store = new StateStore(path.join(temp, "state.json"));
+    await store.load();
+    const id = (await new WorkspaceService(store).createSession(null)).activeSessionId!;
+    let resolveFirst!: () => void;
+    const first = new Promise<void>((resolve) => { resolveFirst = resolve; });
+    const prompts: string[] = [];
+    const selections: unknown[] = [];
+    const service = new SpecialistChatService(store, {
+      status: async () => ({ ready: true, detail: "Fixture provider" }),
+      async run(input) {
+        prompts.push(input.prompt);
+        selections.push({ model: input.model, effort: input.effort });
+        if (input.prompt === "First request") {
+          await first;
+          return "failed";
+        }
+        input.onEvent({ kind: "message", text: "Second request handled." });
+        return "completed";
+      },
+    }, { web: "Web specialist" }, () => {});
+    await service.send(id, "web", "First request");
+    await service.send(id, "web", "Second request", undefined, { model: "chosen-model", effort: "high" });
+    resolveFirst();
+    await waitUntil(() => store.snapshot().sessions[0]!.messages.some((item) =>
+      item.text === "Second request handled."), 2_500);
+    const messages = store.snapshot().sessions[0]!.messages;
+    assert.deepEqual(prompts, ["First request", "Second request"]);
+    assert.deepEqual(selections[1], { model: "chosen-model", effort: "high" });
+    assert.equal(messages[0]!.delivery?.status, "failed");
+    assert.equal(messages[1]!.delivery?.status, "delivered");
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test("the Orchestrator can read specialist advice during its turn and catches up on the next turn", async () => {
+  const { ConversationService } = await import("../electron/conversations");
+  const { SpecialistChatService } = await import("../electron/specialist-chat");
+  const { waitUntil } = await import("./workflow-fixture");
+  const root = await mkdtemp(path.join(os.tmpdir(), "aw-manager-chat-"));
+  const store = new StateStore(path.join(root, "workspace-state.json"));
+  await store.load();
+  const sessionId = (await new WorkspaceService(store).createSession(null)).activeSessionId!;
+  const managerPrompts: string[] = [];
+  const provider: import("../electron/codex").ConversationProvider = {
+    status: async () => ({ ready: true, detail: "Fixture" }),
+    async run(input) {
+      if (input.instructions?.includes("Reply concisely as a specialist")) {
+        await input.started("reviewer-thread", "reviewer-turn");
+        input.onEvent({ kind: "message", text: "Cover keyboard activation." });
+      } else {
+        managerPrompts.push(input.prompt);
+        await input.started("manager-thread", `manager-${managerPrompts.length}`);
+        if (managerPrompts.length === 1) {
+          const request = input.tools?.find((tool) => tool.name === "message_specialist");
+          assert.ok(request);
+          await request.invoke({ role: "reviewer", text: "Suggest one verification check." });
+          const read = input.tools?.find((tool) => tool.name === "read_shared_chat");
+          assert.ok(read);
+          await waitUntil(() => chat().messages.some((item) => item.text === "Cover keyboard activation."), 2_500);
+          assert.match(await read.invoke({}), /Cover keyboard activation/);
+        }
+        input.onEvent({ kind: "message", text: "Ready." });
+      }
+      return "completed";
+    },
+  };
+  const specialists = new SpecialistChatService(store, provider, { reviewer: "Review" }, () => {});
+  const manager = new ConversationService(store, provider, () => {}, undefined, specialists);
+  const chat = () => store.snapshot().sessions[0]!;
+  try {
+    await manager.send(sessionId, "Ask a reviewer for advice.");
+    await manager.wait(sessionId);
+    assert.equal(chat().conversation?.status, "completed", chat().conversation?.detail ?? "The manager turn did not complete.");
+    await waitUntil(() => chat().messages.some((message) => message.text === "Cover keyboard activation."), 2_000);
+    await manager.send(sessionId, "What needs checking?");
+    await manager.wait(sessionId);
+    assert.match(managerPrompts[1] ?? "", /Cover keyboard activation\./);
+    await manager.send(sessionId, "And after that?");
+    await manager.wait(sessionId);
+    assert.equal(managerPrompts[2], "And after that?");
+  } finally {
+    await Promise.all([manager.shutdown(), specialists.shutdown()]);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test("the shared chat records the plan, assignment, review, and verification in order", async () => {
+  const { createWorkflowFixture, finishedSource, fixtureRequest } = await import(
+    "./workflow-fixture"
+  );
+  let reviewPrompt = "";
+  let reviewInstructions = "";
+  const fixture = await createWorkflowFixture({
+    status: async () => ({ ready: true, detail: "Fixture" }),
+    async run(input) {
+      let output: unknown = { note: "Update the label.", criteria: ["Save displays Saved."] };
+      if (input.instructions?.startsWith("# Web")) {
+        output = {
+          summary: "Updated the Save label.",
+          files: [{ path: "button.mjs", content: finishedSource }],
+        };
+      }
+      if (input.instructions?.startsWith("# Code reviewer")) {
+        reviewPrompt = input.prompt;
+        reviewInstructions = input.instructions;
+        output = { summary: "The Save behavior matches the plan.", blocking: [] };
+      }
+      input.onEvent({ kind: "message", text: JSON.stringify(output) });
+      return "completed";
+    },
+  });
+  const { service, sessionId, store } = fixture;
+  const chat = () => store.snapshot().sessions[0]!;
+  try {
+    await service.start(sessionId, fixtureRequest);
+    await service.wait(sessionId);
+    const workflowEvents = () => chat().messages.flatMap((message) =>
+      message.workflow ? [message.workflow.kind] : []);
+    assert.deepEqual(workflowEvents(), ["plan"]);
+    assert.equal(chat().messages.some((message) => message.text === "Updated the Save label."), false);
+    await service.approve(sessionId);
+    await service.wait(sessionId);
+    const current = chat();
+    assert.ok(current.workflow?.review);
+    assert.ok(reviewPrompt.includes(`Revision under review: ${current.workflow.review.commit}\n`));
+    assert.match(reviewInstructions, /## Code review and quality procedure/);
+    for (const axis of ["Correctness", "Readability and simplicity", "Architecture", "Security", "Performance"]) {
+      assert.ok(reviewInstructions.includes(`**${axis}.**`), `Missing review guidance for ${axis}`);
+    }
+    const writer = current.workflow?.agents.find((agent) => agent.role === "web");
+    assert.ok(writer);
+    assert.deepEqual(current.messages.filter((message) => message.agentId === writer.id).map(({ text }) => text),
+      ["Updated the Save label."]);
+    assert.equal(await readFile(path.join(fixture.worktree, "button.mjs"), "utf8"), finishedSource);
+    assert.ok(writer.activity?.some((event) =>
+      event.title.includes("button.mjs") && event.output.includes('+export function statusLabel() { return "Saved"; }')));
+    await service.recordBrowser(sessionId, true, "Save shows Saved in the browser.");
+    await service.waive(sessionId, "local", "Waived for this transcript fixture.");
+    assert.deepEqual(workflowEvents(), [
+      "plan", "plan_approved", "assignment", "review", "local_approval",
+      "check", "check", "completion",
+    ]);
+    const reopened = (await new StateStore(fixture.filename).load()).sessions[0]!;
+    const report = reopened.messages.at(-1);
+    assert.equal(report?.workflow?.kind, "completion");
+    assert.match(report!.text, /waiver/i);
+  } finally {
+    await service.shutdown();
+    await fixture.cleanup();
+  }
+});
+
+test("parallel specialists can each ask in chat and receive the selected reply", async () => {
+  const { createWorkflowFixture, parallelRequest, waitUntil } = await import(
+    "./workflow-fixture"
+  );
+  const answers = new Map<string, string>();
+  const fixture = await createWorkflowFixture({
+    status: async () => ({ ready: true, detail: "Fixture" }),
+    async run(input) {
+      const specialist = input.instructions?.startsWith("# Web")
+        ? "Web"
+        : input.instructions?.startsWith("# Backend") ? "Backend" : undefined;
+      let output: unknown = input.instructions?.startsWith("# Code reviewer")
+        ? { summary: "Reviewed both changes.", blocking: [] }
+        : { note: "Use the agreed contract.", criteria: ["Save uses the API."] };
+      if (specialist) {
+        answers.set(specialist, await input.ask!(`${specialist} needs a decision`));
+        const file = specialist === "Web"
+          ? { path: "button.mjs", content: fixtureWeb }
+          : { path: "api.mjs", content: fixtureApi };
+        output = { summary: "Edited assigned file.", files: [file] };
+      }
+      input.onEvent({ kind: "message", text: JSON.stringify(output) });
+      return "completed";
+    },
+  }, undefined, true);
+  const { service, sessionId, store } = fixture;
+  const chat = () => store.snapshot().sessions[0]!;
+  try {
+    await service.start(sessionId, parallelRequest);
+    await service.wait(sessionId);
+    await service.approve(sessionId);
+    await waitUntil(() =>
+      chat().messages.filter((message) => message.question?.status === "waiting").length === 2,
+      3_000,
+    );
+    const [first, second] = chat().messages.filter((message) => message.question?.status === "waiting");
+    assert.ok(first && second);
+    const firstRole = first.text.split(" ")[0]!;
+    const secondRole = second.text.split(" ")[0]!;
+    await service.answer(sessionId, second.id, "Answer the later question first.");
+    await waitUntil(() => answers.has(secondRole));
+    assert.deepEqual([...answers], [[secondRole, "Answer the later question first."]]);
+    assert.equal(chat().messages.find((message) => message.id === first.id)?.question?.status, "waiting");
+    assert.equal(chat().messages.find((message) => message.id === second.id)?.question?.status, "answered");
+    assert.equal(chat().messages.at(-1)?.replyTo, second.id);
+    await assert.rejects(() => service.answer(sessionId, second.id, "Duplicate"), /question/i);
+
+    await service.answer(sessionId, first.id, "Answer the earlier question second.");
+    await service.wait(sessionId);
+    assert.equal(answers.get(firstRole), "Answer the earlier question second.");
+    assert.equal(chat().workflow?.stage, "verification", chat().workflow?.detail ?? "");
+  } finally {
+    await service.shutdown();
+    await fixture.cleanup();
+  }
+});
+
+test("stopping one workflow agent closes its question while another can finish", async () => {
+  const { createWorkflowFixture, parallelRequest, waitUntil } = await import("./workflow-fixture");
+  const fixture = await createWorkflowFixture({
+    status: async () => ({ ready: true, detail: "Fixture" }),
+    async run(input) {
+      const web = input.instructions?.startsWith("# Web");
+      const backend = input.instructions?.startsWith("# Backend");
+      let output: unknown = { note: "Use the shared contract.", criteria: ["Save uses the API."] };
+      if (web || backend) {
+        const answer = await input.ask!(web ? "Web question" : "Backend question");
+        if (backend) assert.equal(answer, "Continue with the approved contract.");
+        output = {
+          summary: "Edited the assigned file.",
+          files: [web ? { path: "button.mjs", content: fixtureWeb } : { path: "api.mjs", content: fixtureApi }],
+        };
+      }
+      input.onEvent({ kind: "message", text: JSON.stringify(output) });
+      return "completed";
+    },
+  }, undefined, true);
+  const { service, sessionId, store } = fixture;
+  const chat = () => store.snapshot().sessions[0]!;
+  try {
+    await service.start(sessionId, parallelRequest);
+    await service.wait(sessionId);
+    await service.approve(sessionId);
+    await waitUntil(() => chat().messages.filter((message) => message.question?.status === "waiting").length === 2);
+    const web = chat().workflow!.agents.find((agent) => agent.role === "web")!;
+    const other = chat().messages.find((message) => message.text === "Backend question")!;
+    await service.stopAgent(sessionId, web.id);
+    await waitUntil(() => chat().messages.find((message) => message.text === "Web question")?.question?.status === "closed");
+    assert.equal(chat().messages.find((message) => message.id === other.id)?.question?.status, "waiting");
+    await service.answer(sessionId, other.id, "Continue with the approved contract.");
+    await service.wait(sessionId);
+    assert.equal(chat().workflow!.agents.find((agent) => agent.id === web.id)?.status, "stopped");
+    assert.equal(chat().tasks.find((task) => task.owner === "backend")?.integration?.state, "ready");
+    assert.equal(chat().workflow!.stage, "blocked");
+  } finally {
+    await service.shutdown();
+    await fixture.cleanup();
+  }
+});
+
 test("contract revision aborts concurrent writers, preserves branches, and requires new plan approval", async () => {
   const { createWorkflowFixture, parallelRequest, waitUntil } = await import(
     "./workflow-fixture"
@@ -1106,12 +1809,11 @@ test("contract revision aborts concurrent writers, preserves branches, and requi
       5_000,
     );
     const answered = new Set<string>();
+    const nextQuestion = () => store.snapshot().sessions[0]?.messages.find((message) =>
+      message.question?.status === "waiting" && message.agentId);
     for (let index = 0; index < 2; index++) {
-      await waitUntil(
-        () => Boolean(store.snapshot().sessions[0]?.workflow?.question),
-        5_000,
-      );
-      const question = store.snapshot().sessions[0]!.workflow!.question!;
+      await waitUntil(() => Boolean(nextQuestion()), 5_000);
+      const question = nextQuestion()!;
       const role = question.text.split(" ")[0]!;
       answered.add(role);
       await service.answer(sessionId, question.id, `Answer for ${role}`);

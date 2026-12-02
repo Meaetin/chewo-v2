@@ -12,8 +12,11 @@ import { mkdir, readFile } from "node:fs/promises";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import type { CheckoutSelection, WorkflowCheck, WorkflowRequest } from "../src/shared/contracts";
+import type { ProviderSelection } from "../src/shared/provider-controls";
+import { specialistRoles, type SpecialistRole } from "../src/shared/agent-roster";
 import { CodexProvider } from "./codex";
 import { ConversationService } from "./conversations";
+import { SpecialistChatService } from "./specialist-chat";
 import { listProjectFiles, readProjectFile } from "./project-files";
 import { StateStore } from "./storage";
 import { TerminalManager } from "./terminals";
@@ -30,11 +33,14 @@ const appAssets = new Map([
   ["/index.html", "text/html; charset=utf-8"],
   ["/renderer.js", "text/javascript; charset=utf-8"],
   ["/renderer.css", "text/css; charset=utf-8"],
+  ["/fonts/InterVariable.woff2", "font/woff2"],
+  ["/fonts/IBMPlexMono-Regular.woff2", "font/woff2"],
 ]);
 
 let mainWindow: BrowserWindow | null = null;
 let terminalManager: TerminalManager;
 let conversations: ConversationService;
+let specialists: SpecialistChatService;
 let workflows: WorkflowService;
 let closing = false;
 const smoke = process.argv.includes("--smoke");
@@ -126,27 +132,25 @@ app.whenReady().then(async () => {
     store,
     path.join(app.getPath("userData"), "worktrees"),
   );
-  const roles = [
-    "orchestrator",
-    "product-ux",
-    "web",
-    "reviewer",
-    "backend",
-  ] as const;
+  const roles = ["orchestrator", ...specialistRoles] as const;
   const instructions = Object.fromEntries(
     await Promise.all(roles.map(async (role) => [
       role,
       await readFile(path.join(__dirname, "roles", `${role}.md`), "utf8"),
     ])),
   ) as Record<typeof roles[number], string>;
+  specialists = new SpecialistChatService(store, provider, instructions, notify);
   workflows = new WorkflowService(
     store,
     worktrees,
     provider,
     instructions,
-    notify,
+    (event) => {
+      notify(event);
+      specialists.wake(event.sessionId);
+    },
   );
-  conversations = new ConversationService(store, provider, notify, workflows);
+  conversations = new ConversationService(store, provider, notify, workflows, specialists);
   const previews = new Map<string, { revision: string; verify: () => Promise<void> }>();
   function terminalIsVisible(id: string): boolean {
     const state = store.snapshot();
@@ -206,6 +210,10 @@ app.whenReady().then(async () => {
     }
     return workflows.approve(id, revision, checkout);
   });
+  ipcMain.handle("workflow:request-plan-changes", (event, id: string, revision: string, feedback: string) => {
+    fromWindow(event);
+    return workflows.requestPlanChanges(id, revision, feedback);
+  });
   ipcMain.handle("workflow:decline", (event, id: string) => {
     fromWindow(event);
     return workflows.decline(id);
@@ -213,6 +221,14 @@ app.whenReady().then(async () => {
   ipcMain.handle("workflow:stop", (event, id: string) => {
     fromWindow(event);
     return workflows.stop(id);
+  });
+  ipcMain.handle("workflow:stop-agent", (event, id: string, agentId: string) => {
+    fromWindow(event);
+    return workflows.stopAgent(id, agentId);
+  });
+  ipcMain.handle("workflow:message-agent", (event, id: string, agentId: string, text: string) => {
+    fromWindow(event);
+    return workflows.messageAgent(id, agentId, text);
   });
   ipcMain.handle(
     "workflow:revise-contract",
@@ -274,9 +290,29 @@ app.whenReady().then(async () => {
     fromWindow(event);
     return workflows.diff(id);
   });
-  ipcMain.handle("provider:send", (event, id: string, text: string) => {
+  ipcMain.handle("provider:controls", (event) => {
     fromWindow(event);
-    return conversations.send(id, text);
+    return provider.controls();
+  });
+  ipcMain.handle("provider:send", (event, id: string, text: string, attachments?: unknown, selection?: ProviderSelection) => {
+    fromWindow(event);
+    return conversations.send(id, text, attachments, selection);
+  });
+  ipcMain.handle("specialist:send", (event, id: string, role: SpecialistRole, text: string, attachments?: unknown, selection?: ProviderSelection) => {
+    fromWindow(event);
+    return specialists.send(id, role, text, attachments, selection);
+  });
+  ipcMain.handle("specialist:retry", (event, id: string, messageId: string) => {
+    fromWindow(event);
+    return specialists.retry(id, messageId);
+  });
+  ipcMain.handle("specialist:answer", (event, id: string, questionId: string, text: string) => {
+    fromWindow(event);
+    return specialists.answer(id, questionId, text);
+  });
+  ipcMain.handle("specialist:stop", (event, id: string, agentId: string) => {
+    fromWindow(event);
+    return specialists.stop(id, agentId);
   });
   ipcMain.handle("provider:retry", (event, id: string) => {
     fromWindow(event);
@@ -339,8 +375,9 @@ app.whenReady().then(async () => {
     const root = projectPath(projectId);
     const state = store.snapshot();
     return listProjectFiles(
-      state.sessions.find((chat) => chat.id === state.activeSessionId)
+      state.sessions.find((chat) => chat.id === state.activeSessionId && chat.projectId === projectId)
         ?.worktreePath ?? root,
+      { includeGitStatus: true },
     );
   });
   ipcMain.handle(
@@ -441,7 +478,7 @@ app.whenReady().then(async () => {
     if (request.method !== "GET" || url.host !== "local" || !contentType) {
       return new Response(null, { status: 404 });
     }
-    const asset = await readFile(path.join(__dirname, path.basename(url.pathname)));
+    const asset = await readFile(path.join(__dirname, url.pathname.slice(1)));
     return new Response(new Uint8Array(asset), {
       headers: { "Content-Type": contentType, "X-Content-Type-Options": "nosniff" },
     });
@@ -473,6 +510,7 @@ app.on("before-quit", (event) => {
   void Promise.all([
     terminalManager.shutdown(),
     conversations.shutdown(),
+    specialists.shutdown(),
     workflows.shutdown(),
   ]).then(
     () => app.quit(),

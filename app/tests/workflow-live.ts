@@ -35,10 +35,12 @@ async function runUntil(done: () => boolean, expectUxQuestion = false) {
   while (!done() && Date.now() < deadline) {
     const work = chat().workflow;
     if (work?.stage === "blocked") break;
-    if (work?.question) {
+    const question = chat().messages.find((message) =>
+      message.question?.status === "waiting" && message.agentId);
+    if (question) {
       if (asked === 0 && expectUxQuestion) {
         assert.equal(
-          work.agents.find((item) => item.id === work.question!.agentId)?.role,
+          question.question?.speaker,
           "product-ux",
         );
       }
@@ -46,7 +48,7 @@ async function runUntil(done: () => boolean, expectUxQuestion = false) {
       assert.ok(asked < 6, "Too many follow-up questions.");
       await service.answer(
         sessionId,
-        work.question.id,
+        question.id,
         "Yes. Keep the native Save button and keyboard activation. Use the label Saved.",
       );
     } else {

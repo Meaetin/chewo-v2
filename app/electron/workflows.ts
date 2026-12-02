@@ -7,13 +7,18 @@ import type {
   ConversationUpdate,
   TaskRecord,
   WorkflowAgent,
+  WorkflowChatItem,
   WorkflowCheck,
+  WorkflowPlanApproval,
+  PlanRevision,
   WorkflowRecord,
   WorkflowRequest,
   WorkstationSession,
   WritingAssignment,
 } from "../src/shared/contracts";
+import { specialistLabel } from "../src/shared/agent-roster";
 import { ApprovalGate, audit } from "./approvals";
+import { attachmentContext, attachmentImages, validateAttachments } from "./chat-attachments";
 import { type ConversationProvider, object, rejectCredential, safeText } from "./codex";
 import { atomicFolderWrite, describeEdits, type Edit, type TextFile } from "./direct-work";
 import { checkCheckoutConfig, git } from "./git";
@@ -33,7 +38,14 @@ import {
 } from "./worktrees";
 
 type Role = "orchestrator" | "product-ux" | "web" | "reviewer" | "backend";
+type LiveWorkflowAgent = {
+  sessionId: string;
+  controller: AbortController;
+  signal: AbortSignal;
+  steer?: (text: string) => Promise<void>;
+};
 type Stop = { controller: AbortController; promise: Promise<void> };
+const stoppedWorkflowAgent = new Error("A workflow agent was stopped. Review the saved work before continuing.");
 const string = { type: "string" };
 const strings = { type: "array", items: string };
 const schema = (properties: Record<string, unknown>) => ({
@@ -70,6 +82,63 @@ function stringList(value: unknown): string[] {
 function workflow(chat: WorkstationSession): WorkflowRecord {
   if (!chat.workflow) throw new Error("Start a feature workflow first.");
   return chat.workflow;
+}
+
+function postWorkflowItem(chat: WorkstationSession, entry: WorkflowChatItem, text: string) {
+  const id = randomUUID();
+  chat.messages.push({ id, role: "system", text, createdAt: now(), workflow: entry });
+  return id;
+}
+
+function postPlan(chat: WorkstationSession, work: WorkflowRecord) {
+  work.planMessageId = postWorkflowItem(chat, {
+    kind: "plan",
+    revision: structuredClone(work.revisions.at(-1)!),
+    request: structuredClone(work.request),
+    directRoot: work.direct?.root,
+  }, "The Orchestrator proposed a plan.");
+}
+
+function workflowSourceMessage(chat: WorkstationSession, work: WorkflowRecord) {
+  if (work.sourceMessageId) return chat.messages.find(({ id }) => id === work.sourceMessageId);
+  // Saved chat proposals created before source messages were linked.
+  if (work.agents[0]?.role !== "orchestrator") return;
+  const firstPlan = chat.messages.findIndex(({ workflow }) =>
+    workflow?.kind === "plan" && workflow.revision.at === work.revisions[0]?.at
+  );
+  if (firstPlan < 0) return;
+  return chat.messages.slice(0, firstPlan).reverse().find(({ role, replyTo, recipientId }) =>
+    role === "user" && !replyTo && !recipientId
+  );
+}
+
+function approvedRevision(chat: WorkstationSession, work: WorkflowRecord): PlanRevision {
+  const approval = [...chat.messages].reverse().find(({ workflow }) => workflow?.kind === "plan_approved")?.workflow;
+  const plan = approval?.kind === "plan_approved" &&
+    chat.messages.find(({ id }) => id === approval.planId)?.workflow;
+  if (plan && plan.kind === "plan") {
+    const revision = work.revisions.find(({ at }) => at === plan.revision.at);
+    if (revision) return revision;
+  }
+  return work.revisions.at(-1)!;
+}
+
+function recordTaskEdits(chat: WorkstationSession, taskId: string, summary: unknown, files: string[], diff: string) {
+  const agent = workflow(chat).agents.find((item) => item.taskId === taskId);
+  if (!agent) return;
+  const editActivityId = files.length > 0 ? randomUUID() : undefined;
+  if (editActivityId) {
+    (agent.activity ??= []).push({
+      id: editActivityId,
+      title: safeText(`Edited ${files.join(", ")}`, 300),
+      status: "completed",
+      output: safeText(diff, 8_000) || "Diff unavailable.",
+      at: now(),
+    });
+  }
+  const text = safeText(summary, 600).trim();
+  if (!text) return;
+  chat.messages.push({ id: randomUUID(), role: "assistant", agentId: agent.id, editActivityId, text, createdAt: now() });
 }
 
 export function updateCompletion(chat: WorkstationSession, commit: string) {
@@ -112,15 +181,20 @@ export function updateCompletion(chat: WorkstationSession, commit: string) {
     task.updatedAt = now();
   }
   audit(chat, "workflow_completed", `${commit}${waived ? " with waiver" : ""}`);
+  postWorkflowItem(chat, {
+    kind: "completion",
+    report: work.report,
+    evidenceIndexes: checks.map((check) => work.checks.indexOf(check!)),
+  }, waived ? "Completed with a waiver" : "Workflow completed");
 }
 
 export class WorkflowService {
   private running = new Map<string, Stop>();
+  private agentRuns = new Map<string, LiveWorkflowAgent>();
   private questions = new Map<
     string,
-    { id: string; answer: (text: string) => void }
+    { sessionId: string; agentId: string; signal: AbortSignal; answer: (text: string) => void }
   >();
-  private questionQueue = new Map<string, Promise<void>>();
   private reservations = new Set<string>();
   private directWrites = new Set<string>();
   private readonly gate: ApprovalGate;
@@ -145,7 +219,7 @@ export class WorkflowService {
     if (!direct && (!request?.previewFile || !request.checkFile)) {
       throw new Error("Choose an HTML preview and a separate JavaScript verification file.");
     }
-    const normalized = await this.validateRequest(chat.checkout?.path ?? project.path,
+    const { request: normalized } = await this.validateRequest(chat.checkout?.path ?? project.path,
       direct ? { ...request, parallel: undefined } : request);
     await this.change(id, (chat) => {
       if (chat.workflow) throw new Error("A feature already exists.");
@@ -181,7 +255,7 @@ export class WorkflowService {
     if (head !== planningHead) throw new Error("The revision changed during planning. Ask for a new plan.");
     if (!direct && !head) throw new Error("The session worktree no longer has a Git base.");
     const projectBase = chat.checkout?.baseCommit ?? head ?? undefined;
-    const request = await this.validateRequest(root, {
+    const { request, sourceFiles } = await this.validateRequest(root, {
       intent,
       files: stringList(proposal.files),
       previewFile: typeof proposal.previewFile === "string" && proposal.previewFile.trim()
@@ -195,6 +269,9 @@ export class WorkflowService {
       if (current.workflow) throw new Error("This chat already has a plan.");
       current.workflow = {
         request,
+        sourceMessageId: [...chat.messages].reverse().find(({ role, replyTo, recipientId }) =>
+          role === "user" && !replyTo && !recipientId)?.id,
+        sourceFiles: !direct && !chat.checkout ? sourceFiles : undefined,
         direct: direct ? { root } : undefined,
         stage: "plan_review",
         revisions: [{
@@ -218,11 +295,12 @@ export class WorkflowService {
         changedFiles: [],
         checks: [],
       };
+      postPlan(current, current.workflow);
       audit(current, "plan_proposed", "Orchestrator proposed a plan and file scope in chat.");
     });
   }
 
-  private async validateRequest(root: string, request: WorkflowRequest): Promise<WorkflowRequest> {
+  private async validateRequest(root: string, request: WorkflowRequest) {
     if (
       !request || typeof request.intent !== "string" ||
       !request.intent.trim() || request.intent.length > 4_000 ||
@@ -250,19 +328,30 @@ export class WorkflowService {
     for (const file of verificationPaths(request)) {
       rejectCredential((await readProjectFile(root, file)).content, `File ${file}`);
     }
-    await this.context(root, files);
+    const scopedFiles = await this.scopedFiles(root, files);
     const parallel = request.parallel === undefined
       ? undefined
       : validateParallelPlan(request.parallel, files);
     if (parallel) rejectCredential(JSON.stringify(parallel), "The parallel plan");
 
-    return { ...request, intent: request.intent.trim(), files, parallel };
+    return {
+      request: { ...request, intent: request.intent.trim(), files, parallel },
+      sourceFiles: [...new Set([
+        ...scopedFiles.filter(({ content }) => content !== null).map(({ path }) => path),
+        ...verificationPaths(request),
+      ])],
+    };
   }
 
-  private async plan(id: string, signal: AbortSignal) {
+  private async plan(id: string, signal: AbortSignal, feedback?: string) {
     const chat = this.chat(id);
     const work = workflow(chat);
-    const root = this.workflowRoot(chat);
+    const project = feedback && this.store.snapshot().projects.find((item) => item.id === chat.projectId);
+    const checkout = work.replaceCheckout ? undefined : chat.checkout;
+    const root = work.direct?.root ?? checkout?.path ?? (project ? project.path : this.workflowRoot(chat));
+    if (feedback && await realpath(root) !== root) throw new Error("The project folder moved.");
+    const planHead = feedback && !work.direct ? await gitHead(root) : undefined;
+    if (feedback && !work.direct && !planHead) throw new Error("The project no longer has a Git base.");
     const context = await this.context(root, this.workflowPaths(work.request));
     const folderBase = work.direct ? sha(context) : undefined;
     const prompt =
@@ -274,6 +363,9 @@ export class WorkflowService {
         ? `\nProposed shared contract and assignments: ${
           JSON.stringify(work.request.parallel)
         }`
+        : "") +
+      (feedback
+        ? `\nPrior plan: ${JSON.stringify(work.revisions.at(-1))}\nUser requested these plan changes: ${JSON.stringify(feedback)}`
         : "");
     const design = await this.role(
       id,
@@ -304,8 +396,13 @@ export class WorkflowService {
         at: now(),
         contract: work.request.parallel?.contract,
         folderBase,
+        ...(feedback && planHead ? {
+          projectBase: checkout?.baseCommit ?? planHead,
+          plannedHead: checkout ? planHead : undefined,
+        } : {}),
       });
       work.stage = "plan_review";
+      postPlan(chat, work);
       audit(
         chat,
         "plan_proposed",
@@ -314,10 +411,36 @@ export class WorkflowService {
     });
   }
 
-  async approve(id: string, expectedRevision?: string, checkout?: CheckoutSelection) {
+  async requestPlanChanges(id: string, expectedRevision: string, feedback: string) {
+    if (typeof feedback !== "string" || !feedback.trim() || feedback.length > 4_000) {
+      throw new Error("Describe the requested plan changes in up to 4,000 characters.");
+    }
+    rejectCredential(feedback, "The requested plan changes");
+    const previous = activeChat(this.store.snapshot(), id);
+    if (this.running.has(id) || previous.conversation?.status === "running" || previous.conversation?.status === "waiting") {
+      throw new Error("Wait for the current plan to finish.");
+    }
+    const text = feedback.trim();
+    await this.change(id, (chat, work) => {
+      if (work.stage !== "plan_review" || !work.revisions.length ||
+        JSON.stringify(work.revisions.at(-1)) !== expectedRevision) {
+        throw new Error("The plan changed. Review the current plan before requesting changes.");
+      }
+      work.stage = "planning";
+      delete work.detail;
+      chat.messages.push({ id: randomUUID(), role: "user", text, replyTo: work.planMessageId, createdAt: now() });
+      postWorkflowItem(chat, { kind: "plan_changes_requested" }, "You requested changes to the plan.");
+      audit(chat, "plan_changes_requested", "The user asked the Orchestrator to revise the plan.");
+    });
+    this.launch(id, (signal) => this.plan(id, signal, text));
+    return this.store.snapshot();
+  }
+
+  async approve(id: string, expectedRevision?: string, checkout?: CheckoutSelection): Promise<WorkflowPlanApproval> {
     const chat = activeChat(this.store.snapshot(), id);
     const work = workflow(chat);
     const base = work.revisions.at(-1)?.projectBase;
+    const needsCheckout = !work.direct && (!chat.checkout || work.replaceCheckout);
     if (this.running.has(id)) {
       throw new Error("Wait for the current operation to finish.");
     }
@@ -342,21 +465,23 @@ export class WorkflowService {
         throw new Error("Project files changed after planning. Request a new plan before editing.");
       }
     }
-    if (!work.direct && !chat.checkout && !selection) {
+    if (needsCheckout && !selection) {
       const preview = await this.worktrees.preview(id);
       if (base && preview.preview.baseCommit !== base) {
         throw new Error("The project base changed after planning. Decline this plan and request a new one.");
       }
-      if (preview.preview.dirty) {
-        throw new Error("Review the project's uncommitted changes before approving.");
+      if (preview.preview.dirty || preview.preview.requiredFiles.length) {
+        return { kind: "checkout_review_required", checkout: preview };
       }
       selection = { id: preview.id, choice: "commit", files: [] };
     }
-    if (base && chat.checkout && chat.checkout.baseCommit !== base) {
+    if (needsCheckout && selection) this.worktrees.validateSelection(id, selection, base);
+    if (!needsCheckout && !work.direct && selection) throw new Error("This plan already has a session worktree.");
+    if (!needsCheckout && base && chat.checkout && chat.checkout.baseCommit !== base) {
       throw new Error("The session worktree uses a different base. Prepare a new plan.");
     }
     const plannedHead = work.revisions.at(-1)?.plannedHead;
-    if (plannedHead && chat.checkout &&
+    if (!needsCheckout && plannedHead && chat.checkout &&
       await this.cleanHead(chat.checkout.path, chat.checkout.branch) !== plannedHead) {
       throw new Error("The session worktree changed after planning. Prepare a new plan.");
     }
@@ -373,6 +498,8 @@ export class WorkflowService {
         );
       }
       work.stage = "execution";
+      delete work.detail;
+      postWorkflowItem(chat, { kind: "plan_approved", planId: work.planMessageId }, "You approved the plan.");
       audit(chat, "plan_approved", work.direct
         ? `User approved edits in ${work.direct.root}.`
         : "User approved the plan and file scope.");
@@ -381,18 +508,20 @@ export class WorkflowService {
       id,
       async (signal) => {
         if (work.direct) return this.implementDirect(id, signal);
-        if (!chat.checkout && selection) {
+        if (needsCheckout && selection) {
           await this.worktrees.start(id, selection.id, selection.choice, selection.files, base);
-          const prepared = this.chat(id).checkout;
-          if (!prepared) throw new Error("The worktree could not be prepared.");
-          await this.validateRequest(prepared.path, work.request);
+          const prepared = this.chat(id);
+          if (!prepared.checkout || prepared.setup?.state === "failed") {
+            throw new Error(prepared.setup?.detail ?? "The worktree could not be prepared.");
+          }
+          await this.validateRequest(prepared.checkout.path, work.request);
         }
         if (signal.aborted) throw new Error("Workflow stopped.");
         if (work.request.parallel) await this.implementParallel(id, signal);
         else await this.implement(id, signal);
       },
     );
-    return this.store.snapshot();
+    return { kind: "approved", state: this.store.snapshot() };
   }
 
   async decline(id: string) {
@@ -401,6 +530,7 @@ export class WorkflowService {
       if (work.stage !== "plan_review" || chat.tasks.length) {
         throw new Error("This plan cannot be declined.");
       }
+      postWorkflowItem(chat, { kind: "plan_declined", planId: work.planMessageId }, "You declined the plan.");
       delete chat.workflow;
       audit(chat, "plan_declined", "User declined the plan.");
     });
@@ -419,7 +549,49 @@ export class WorkflowService {
           ? "Workflow stopped. Review the project folder before retrying."
           : "Workflow stopped. Task branches and the integrated revision were preserved.";
       }
+      postWorkflowItem(chat, { kind: "stopped" }, "You stopped the workflow.");
       audit(chat, "workflow_stopped", "Cancellation requested by the user.");
+    });
+    return this.store.snapshot();
+  }
+
+  async stopAgent(id: string, agentId: string) {
+    const chat = activeChat(this.store.snapshot(), id);
+    const agent = chat.workflow?.agents.find((item) => item.id === agentId);
+    const run = this.agentRuns.get(agentId);
+    if (run?.sessionId !== id || run.controller.signal.aborted ||
+        (agent?.status !== "running" && agent?.status !== "waiting")) {
+      throw new Error("This workflow agent is not running.");
+    }
+    run.controller.abort(stoppedWorkflowAgent);
+    return this.store.snapshot();
+  }
+
+  async messageAgent(id: string, agentId: string, text: string) {
+    const chat = activeChat(this.store.snapshot(), id);
+    const run = this.agentRuns.get(agentId);
+    const agent = chat.workflow?.agents.find((item) => item.id === agentId);
+    if (run?.sessionId !== id || !run.steer || run.signal.aborted ||
+      agent?.status !== "running") {
+      throw new Error("This agent does not have a live turn that can receive this message.");
+    }
+    if (typeof text !== "string" || !text.trim() || text.length > 4_000) {
+      throw new Error("Enter a message up to 4,000 characters.");
+    }
+    const message = text.trim();
+    rejectCredential(message, "Your message");
+    await run.steer(message);
+    await this.change(id, (current, work) => {
+      const target = work.agents.find((item) => item.id === agentId)!;
+      (target.activity ??= []).push({
+        id: randomUUID(), title: "Message from you", output: message,
+        status: "completed", at: now(),
+      });
+      current.messages.push({
+        id: randomUUID(), role: "user", text: message,
+        recipientId: agentId, createdAt: now(),
+      });
+      audit(current, "workflow_agent_steered", agentId);
     });
     return this.store.snapshot();
   }
@@ -454,6 +626,7 @@ export class WorkflowService {
         "Review the revised contract before creating fresh task branches.";
       delete work.checkApprovalId;
       delete work.review;
+      delete work.reviewMessageId;
       delete work.report;
       for (const task of chat.tasks) {
         if (!task.integration || task.integration.state === "integrated") {
@@ -468,6 +641,7 @@ export class WorkflowService {
         at: now(),
         contract: next.contract,
       });
+      postPlan(chat, work);
       audit(
         chat,
         "contract_revised",
@@ -483,9 +657,10 @@ export class WorkflowService {
     }
     const chat = activeChat(this.store.snapshot(), id);
     const current = workflow(chat);
+    if (current.stage !== "blocked") throw new Error("There is no blocked implementation to fix.");
     const restartPlan = !current.revisions.length;
+    const retryReason = current.detail ?? "Address the recorded review findings or check failures.";
     if (current.direct) {
-      if (current.stage !== "blocked") throw new Error("There is no blocked implementation to fix.");
       const folderBase = await this.folderRevision(await this.directRoot(current), current.request);
       if (restartPlan) {
         await this.change(id, (_, work) => {
@@ -497,12 +672,13 @@ export class WorkflowService {
         await this.change(id, (chat, work) => {
           if (work.stage !== "blocked") throw new Error("A fix is already being prepared.");
           work.revisions.push({
-            note: "Address the recorded issue within the same files in the project folder.",
-            criteria: work.revisions.at(-1)!.criteria,
+            ...approvedRevision(chat, work),
             at: now(),
             folderBase,
+            retryReason,
           });
           work.stage = "plan_review";
+          postPlan(chat, work);
           delete work.detail;
           delete work.checkApprovalId;
           for (const task of chat.tasks) if (task.status === "waiting") task.status = "failed";
@@ -511,7 +687,7 @@ export class WorkflowService {
       }
       return this.store.snapshot();
     }
-    if (!chat.checkout) {
+    if (!chat.checkout || current.replaceCheckout) {
       await this.change(id, (_, work) => {
         if (work.stage !== "blocked" || !work.revisions.length) {
           throw new Error("Review the plan before preparing the worktree.");
@@ -521,6 +697,7 @@ export class WorkflowService {
       });
       return this.store.snapshot();
     }
+    if (!restartPlan && await this.reviewMissingSource(id, chat, current)) return this.store.snapshot();
     await this.change(id, (chat, work) => {
       if (work.stage !== "blocked") {
         throw new Error("There is no blocked implementation to fix.");
@@ -541,14 +718,7 @@ export class WorkflowService {
           task.status = "failed";
         }
       }
-      const previous = work.revisions.at(-1)!;
-      work.revisions.push({
-        note: "Fix the recorded check or review failures.",
-        criteria: previous.criteria,
-        at: now(),
-        contract: previous.contract,
-        contractCommit: previous.contractCommit,
-      });
+      delete work.detail;
       work.stage = "execution";
       audit(
         chat,
@@ -559,37 +729,68 @@ export class WorkflowService {
     this.launch(
       id,
       (signal) =>
-        restartPlan ? this.plan(id, signal) : this.implement(id, signal),
+        restartPlan ? this.plan(id, signal) : this.implement(id, signal, retryReason),
     );
     return this.store.snapshot();
   }
 
+  private async reviewMissingSource(id: string, chat: WorkstationSession, work: WorkflowRecord) {
+    const revision = approvedRevision(chat, work);
+    const checkout = chat.checkout!;
+    const plannedOnProject = revision.projectBase && !revision.plannedHead;
+    const candidates = work.sourceFiles ?? (plannedOnProject ? this.workflowPaths(work.request) : []);
+    let missing = (await this.scopedFiles(checkout.path, candidates))
+      .filter(({ content }) => content === null).map(({ path }) => path);
+    if (missing.length && !work.sourceFiles) {
+      const project = this.store.snapshot().projects.find(({ id }) => id === chat.projectId);
+      if (!project) throw new Error("The project for this workflow could not be found.");
+      missing = (await this.scopedFiles(project.path, missing))
+        .filter(({ content }) => content !== null).map(({ path }) => path);
+    }
+    if (!missing.length) return false;
+    if (await this.cleanHead(checkout.path, checkout.branch) !== checkout.startCommit) {
+      throw new Error(`The worktree has advanced and is missing planned source files: ${missing.join(", ")}. Prepare a plan from a worktree that contains those files.`);
+    }
+    await this.change(id, (chat, work) => {
+      if (work.stage !== "blocked") throw new Error("A fix is already being prepared.");
+      work.sourceFiles ??= missing;
+      work.replaceCheckout = true;
+      work.stage = "plan_review";
+      work.detail = `Review the worktree and include the missing source files: ${missing.join(", ")}.`;
+      work.revisions.push({ ...revision, at: now(), retryReason: work.detail });
+      postPlan(chat, work);
+      audit(chat, "checkout_review_required", work.detail);
+    });
+    return true;
+  }
+
   async answer(id: string, questionId: string, text: string) {
     activeChat(this.store.snapshot(), id);
-    const question = this.questions.get(id);
+    const question = this.questions.get(questionId);
     if (
-      !question || question.id !== questionId || typeof text !== "string" ||
+      question?.sessionId !== id || question.signal.aborted || typeof text !== "string" ||
       !text.trim() || text.length > 4_000
     ) {
       throw new Error("Enter a valid answer to the active question.");
     }
     rejectCredential(text, "Your answer");
+    const answer = text.trim();
     await this.change(id, (chat, work) => {
-      const agent = work.agents.find((agent) =>
-        agent.id === work.question?.agentId
-      );
-      if (work.question?.id !== questionId || !agent) {
+      const agent = work.agents.find((agent) => agent.id === question.agentId);
+      const saved = chat.messages.find((item) => item.id === questionId);
+      if (
+        question.signal.aborted || !agent ||
+        saved?.agentId !== agent.id || saved.question?.status !== "waiting"
+      ) {
         throw new Error("The question has closed.");
       }
-      agent.transcript.push(`User: ${text.trim()}`);
-      const saved = chat.messages.find((item) => item.id === questionId);
-      if (saved?.question) saved.question.status = "answered";
-      chat.messages.push({ id: randomUUID(), role: "user", text: text.trim(), createdAt: now() });
+      agent.transcript.push(`User: ${answer}`);
+      saved.question.status = "answered";
+      chat.messages.push({ id: randomUUID(), role: "user", text: answer, createdAt: now(), replyTo: questionId });
       agent.status = "running";
-      delete work.question;
       audit(chat, "agent_question_answered", agent.id);
     });
-    question.answer(text.trim());
+    question.answer(answer);
   }
 
   async requestCheck(id: string) {
@@ -623,6 +824,9 @@ export class WorkflowService {
       });
       return this.store.snapshot();
     }
+    await this.change(id, (chat) => {
+      postWorkflowItem(chat, { kind: "local_approved" }, "You approved the local test command.");
+    });
     this.launch(id, async (signal) => {
       const result = await this.gate.run(id, approvalId, scope, async () => {
         const current = await this.checkScope(id);
@@ -750,11 +954,11 @@ export class WorkflowService {
             error instanceof Error ? error.message : String(error),
             600,
           );
-          const saved = chat.messages.find((item) => item.id === work.question?.id);
-          if (saved?.question?.status === "waiting") saved.question.status = "closed";
-          delete work.question;
           for (const task of chat.tasks) {
             if (task.status === "running") task.status = "failed";
+          }
+          if (!controller.signal.aborted) {
+            postWorkflowItem(chat, { kind: "blocked" }, work.detail);
           }
           audit(chat, "workflow_blocked", work.detail);
         })
@@ -781,21 +985,38 @@ export class WorkflowService {
       status: "running",
       transcript: [],
     };
+    const lifetime = new AbortController();
+    const agentSignal = AbortSignal.any([signal, lifetime.signal]);
     await this.change(id, (_, work) => work.agents.push(agent));
-    const decisions = workflow(this.chat(id)).agents.flatMap((item) =>
+    const run: LiveWorkflowAgent = {
+      sessionId: id,
+      controller: lifetime,
+      signal: agentSignal,
+    };
+    this.agentRuns.set(agentId, run);
+    const chat = this.chat(id);
+    const work = workflow(chat);
+    const decisions = work.agents.flatMap((item) =>
       item.transcript.filter((message) =>
         message.startsWith("Question:") || message.startsWith("User:")
       )
     );
     let response = "";
     try {
+      const source = workflowSourceMessage(chat, work);
+      const references = validateAttachments(source?.attachments);
+      const images = attachmentImages(references);
+      const sourceRequest = source
+        ? `Original user request for context. Follow the current workflow plan and file scope:\n${JSON.stringify(source.text)}`
+        : "";
+      const decisionContext = decisions.length
+        ? `Recorded user decisions. Reuse these answers without asking the same question again:\n${decisions.join("\n")}`
+        : "";
       const status = await this.provider.run({
-        prompt: decisions.length
-          ? `${prompt}\nRecorded user decisions. Reuse these answers without asking the same question again:\n${
-            decisions.join("\n")
-          }`
-          : prompt,
-        signal,
+        prompt: [prompt, sourceRequest, attachmentContext(references), decisionContext].filter(Boolean).join("\n"),
+        images,
+        model: images ? chat.conversation?.selection?.model : undefined,
+        signal: agentSignal,
         outputSchema,
         instructions: `${
           this.roles[role]
@@ -809,26 +1030,38 @@ export class WorkflowService {
                 turnId,
               }),
           ),
-        ask: (question) => this.ask(id, agentId, question, signal),
+        ask: (question) => this.ask(id, agentId, question, agentSignal),
+        steer: (send) => { run.steer = send; },
         onEvent: (event) => {
           if (event.kind === "message") response = event.text;
         },
       });
+      agentSignal.throwIfAborted();
       if (status !== "completed") throw new Error(`${role} turn ${status}.`);
       const result = object(JSON.parse(response));
       await this.change(id, (_, work) => {
+        agentSignal.throwIfAborted();
         const agent = work.agents.find((item) => item.id === agentId)!;
         agent.status = "done";
         agent.transcript.push(safeText(result.summary ?? result.note, 4000));
       });
+      agentSignal.throwIfAborted();
       return result;
     } catch (error) {
-      await this.change(id, (_, work) => {
+      const stopped = lifetime.signal.reason === stoppedWorkflowAgent;
+      lifetime.abort();
+      await this.change(id, (chat, work) => {
         const agent = work.agents.find((item) => item.id === agentId)!;
-        agent.status = "failed";
-        agent.transcript.push("The agent did not return a usable result.");
+        agent.status = stopped ? "stopped" : "failed";
+        agent.transcript.push(stopped ? "Stopped by the user." : "The agent did not return a usable result.");
+        if (stopped) {
+          postWorkflowItem(chat, { kind: "agent_stopped" }, `You stopped ${specialistLabel(role)}.`);
+        }
       });
-      throw error;
+      throw stopped ? stoppedWorkflowAgent : error;
+    } finally {
+      this.agentRuns.delete(agentId);
+      lifetime.abort();
     }
   }
 
@@ -838,28 +1071,10 @@ export class WorkflowService {
     text: string,
     signal: AbortSignal,
   ) {
-    const predecessor = this.questionQueue.get(id);
-    let release!: () => void;
-    const next = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    this.questionQueue.set(id, next);
-    await predecessor;
-    try {
-      signal.throwIfAborted();
-      return await this.presentQuestion(id, agentId, text, signal);
-    } finally {
-      if (this.questionQueue.get(id) === next) this.questionQueue.delete(id);
-      release();
+    signal.throwIfAborted();
+    if ([...this.questions.values()].some((question) => question.agentId === agentId)) {
+      throw new Error("This agent already has a question waiting for an answer.");
     }
-  }
-
-  private async presentQuestion(
-    id: string,
-    agentId: string,
-    text: string,
-    signal: AbortSignal,
-  ) {
     const questionId = randomUUID();
     let answer!: (text: string) => void;
     let stop!: (reason: Error) => void;
@@ -868,17 +1083,17 @@ export class WorkflowService {
       stop = reject;
     });
     void response.catch(() => {});
-    this.questions.set(id, { id: questionId, answer });
-    const abort = () => stop(new Error("Workflow stopped."));
+    this.questions.set(questionId, { sessionId: id, agentId, signal, answer });
+    const abort = () => stop(new Error("The agent's question has closed."));
     signal.addEventListener("abort", abort, { once: true });
     try {
       await this.change(id, (chat, work) => {
-        work.question = { id: questionId, agentId, text };
+        signal.throwIfAborted();
         const agent = work.agents.find((item) => item.id === agentId)!;
         agent.status = "waiting";
         agent.transcript.push(`Question: ${text}`);
         chat.messages.push({
-          id: questionId, role: "assistant", text, createdAt: now(),
+          id: questionId, role: "assistant", agentId, text, createdAt: now(),
           question: { status: "waiting", speaker: agent.role },
         });
         audit(chat, "agent_question_asked", agentId);
@@ -886,7 +1101,13 @@ export class WorkflowService {
       return await response;
     } finally {
       signal.removeEventListener("abort", abort);
-      this.questions.delete(id);
+      this.questions.delete(questionId);
+      if (signal.aborted) {
+        await this.change(id, (chat) => {
+          const question = chat.messages.find((item) => item.id === questionId)?.question;
+          if (question?.status === "waiting") question.status = "closed";
+        });
+      }
     }
   }
 
@@ -961,10 +1182,10 @@ export class WorkflowService {
     return contents;
   }
 
-  private async implement(id: string, signal: AbortSignal) {
+  private async implement(id: string, signal: AbortSignal, retryReason?: string) {
     const chat = this.chat(id);
     const work = workflow(chat);
-    const revision = work.revisions.at(-1)!;
+    const revision = retryReason ? approvedRevision(chat, work) : work.revisions.at(-1)!;
     const base = await this.cleanHead(
       chat.checkout!.path,
       chat.checkout!.branch,
@@ -987,7 +1208,7 @@ export class WorkflowService {
     try {
       const [task] = await this.stageTasks(id, [{
         key: "web",
-        title: work.revisions.length > 1
+        title: retryReason || revision.retryReason
           ? "Fix implementation"
           : "Implement feature",
         role: "web",
@@ -995,7 +1216,7 @@ export class WorkflowService {
         dependencies: [],
         resources,
       }], revision.contractCommit);
-      await this.runTask(id, task!, base, signal);
+      await this.runTask(id, task!, base, signal, retryReason, revision);
       await this.mergeTask(id, task!.id, base, signal);
     } finally {
       for (const resource of resources) this.reservations.delete(resource);
@@ -1028,6 +1249,7 @@ export class WorkflowService {
         `Acceptance criteria: ${JSON.stringify(revision.criteria)}`,
         `Editable files: ${JSON.stringify(work.request.files)}`,
         `Current file contents: ${JSON.stringify(before)}`,
+        revision.retryReason ? `Retry reason: ${revision.retryReason}` : "",
         `Prior findings and checks: ${JSON.stringify([work.review?.blocking, work.checks.slice(-2)])}`,
         "Return complete UTF-8 contents for each changed editable file. The workstation applies the approved edits directly in the project folder.",
       ].join("\n"), editsSchema, signal, task!.id);
@@ -1077,6 +1299,7 @@ export class WorkflowService {
         record.evidence.push(`Applied in ${root}`);
         current.direct = { root, revision: receipt, diff };
         current.changedFiles = files;
+        recordTaskEdits(chat, record.id, result.summary, files.map((file) => file.path), diff);
         audit(chat, "folder_edits_applied", receipt);
       });
       await this.review(id, signal);
@@ -1179,6 +1402,11 @@ export class WorkflowService {
     await this.change(id, (chat, work) => {
       delete work.detail;
       chat.tasks.push(...tasks);
+      for (const task of tasks) {
+        if (task.owner) {
+          postWorkflowItem(chat, { kind: "assignment", taskId: task.id, assignee: task.owner }, task.title);
+        }
+      }
       audit(chat, "tasks_planned", tasks.map((task) => task.title).join(", "));
     });
     return tasks;
@@ -1205,11 +1433,13 @@ export class WorkflowService {
     record: TaskRecord,
     base: string,
     signal: AbortSignal,
+    retryReason?: string,
+    approvedPlan?: PlanRevision,
   ) {
     signal.throwIfAborted();
     const work = workflow(this.chat(id));
     const scope = record.ownedFiles!;
-    const revision = work.revisions.at(-1)!;
+    const revision = approvedPlan ?? work.revisions.at(-1)!;
     await this.updateTask(id, record.id, (task, chat) => {
       task.status = "running";
       task.integration = { state: "editing" };
@@ -1224,6 +1454,7 @@ export class WorkflowService {
       `Request: ${work.request.intent}`,
       `Your assignment: ${record.title}`,
       `Plan: ${JSON.stringify(revision)}`,
+      retryReason ? `Retry reason: ${retryReason}` : "",
       `Owned files: ${context}`,
       `Existing browser entry for context only: ${entry}`,
       `Prior blocking findings: ${JSON.stringify(work.review?.blocking ?? [])}`,
@@ -1254,10 +1485,13 @@ export class WorkflowService {
     if (!files.length || files.some((file) => !scope.includes(file))) {
       throw new Error("Task commit does not match its file ownership.");
     }
+    const diff = await git(checkout.path, "diff", "--no-ext-diff", "--no-textconv", base, commit, "--", ...files)
+      .catch(() => "");
     await this.updateTask(id, record.id, (task, chat) => {
       task.status = "waiting";
       task.integration = { state: "ready", taskCommit: commit, files };
       task.evidence.push(`Task commit ${commit}`);
+      recordTaskEdits(chat, task.id, result.summary, files, diff);
       audit(chat, "task_committed", commit);
     });
   }
@@ -1403,12 +1637,13 @@ export class WorkflowService {
       "Review the combined changes",
       [
         `Request: ${work.request.intent}`,
+        `Revision under review: ${commit}`,
         `Acceptance criteria: ${
           JSON.stringify(work.revisions.at(-1)?.criteria)
         }`,
         `Exact combined diff:\n${diff}`,
         `Current browser entry and test source:\n${context}`,
-        "Identify concrete blocking correctness, security, and accessibility issues in the supplied code. When a browser entry is supplied, inspect its interaction wiring before drawing conclusions about the diff. Checks and browser evidence are separate gates.",
+        "Apply the supplied review procedure. When a browser entry is supplied, inspect its interaction wiring before drawing conclusions about the diff. Checks and browser evidence are separate gates.",
       ].join("\n"),
       reviewSchema,
       signal,
@@ -1424,6 +1659,8 @@ export class WorkflowService {
         summary: safeText(reviewed.summary, 4000),
       };
       work.stage = blocking.length ? "blocked" : "verification";
+      work.reviewMessageId = postWorkflowItem(chat, { kind: "review", review: work.review },
+        blocking.length ? "Independent review found blockers." : "Independent review passed.");
       audit(chat, blocking.length ? "review_blocked" : "review_passed", commit);
     });
     if (!blocking.length && work.request.checkFile) await this.proposeCheck(id);
@@ -1432,8 +1669,12 @@ export class WorkflowService {
   private async proposeCheck(id: string) {
     const { scope } = await this.checkScope(id);
     const approval = await this.gate.propose(id, scope);
-    await this.change(id, (_, work) => {
+    await this.change(id, (chat, work) => {
       work.checkApprovalId = approval.id;
+      if (!chat.messages.some((message) =>
+        message.workflow?.kind === "local_approval" && message.workflow.approvalId === approval.id)) {
+        postWorkflowItem(chat, { kind: "local_approval", approvalId: approval.id }, "Review the local test command.");
+      }
     });
   }
 
@@ -1520,6 +1761,8 @@ export class WorkflowService {
         throw new Error("Check refers to an unreviewed revision.");
       }
       work.checks.push(check);
+      postWorkflowItem(chat, { kind: "check", check, index: work.checks.length - 1 },
+        `${check.kind === "local" ? "Local test" : "Browser check"} · ${check.status}`);
       audit(chat, `check_${check.status}`, `${check.kind} · ${check.commit}`);
       updateCompletion(chat, check.commit);
     });

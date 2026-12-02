@@ -1,17 +1,25 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent } from "react";
-import { Badge } from "./registry/cuelark/ui/badge";
+import { Hash } from "lucide-react";
 import {
   Conversation,
   ConversationContent,
 } from "./registry/cuelark/ui/conversation";
 import { FileTree } from "./registry/cuelark/ui/file-tree";
-import { Message, MessageContent } from "./registry/cuelark/ui/message";
-import { ModelSelector } from "./registry/cuelark/ui/model-selector";
-import { PromptInput } from "./registry/cuelark/ui/prompt-input";
+import { AssistantProse, ChatEvent, ChatRow, ChatStatus, type ChatTone } from "./ChatSurfaces";
+import { AssistantMessage, ChatReferences } from "./AssistantMessage";
+import { PromptInput, type MentionTarget } from "./registry/cuelark/ui/prompt-input";
+import { ComposerProviderControls, ComposerUsageIndicator } from "./ComposerProviderControls";
+import { MessageAttachments, readChatFiles } from "./ChatAttachments";
 import { TerminalSurface } from "./TerminalSurface";
 import { CheckoutPane } from "./CheckoutPane";
 import { roleLabel, WorkflowPane } from "./WorkflowPane";
+import { WorkflowTranscriptActions, WorkflowTranscriptItem } from "./WorkflowTranscript";
+import { SpecialistActivityPane } from "./SpecialistActivityPane";
+import { specialistLabel, specialistRoles } from "./shared/agent-roster";
+import { attachmentAccept } from "./shared/chat-attachments";
+import type { ProviderControls, ProviderSelection } from "./shared/provider-controls";
+import { composerCommandOptions, selectedComposerCommand, type ComposerCommand } from "./shared/composer-commands";
 import type {
   ProjectFile,
   ProjectTree,
@@ -21,15 +29,17 @@ import type {
 } from "./shared/contracts";
 
 type Theme = "light" | "dark";
+type AgentPane = { kind: "specialist"; agentId: string } | { kind: "workflow"; agentId?: string };
 type Pane =
   | { kind: "chat" }
-  | { kind: "file"; path: string }
+  | { kind: "file"; path: string; back?: AgentPane }
+  | { kind: "combined-diff"; sessionId: string; text: string }
   | {
     kind: "terminal";
   }
   | { kind: "activity" }
   | { kind: "checkout" }
-  | { kind: "workflow"; agentId?: string };
+  | AgentPane;
 const workflowStages = [
   "Planning",
   "Execution",
@@ -44,17 +54,6 @@ const agentStage: Record<string, string> = {
   backend: "Execution",
   reviewer: "Review",
 };
-const models = [
-  { id: "codex", name: "Codex", provider: "OpenAI" },
-  {
-    id: "claude",
-    name: "Claude",
-    provider: "Anthropic",
-    tags: ["Unavailable"],
-    disabled: true,
-  },
-];
-
 function currentTheme(): Theme {
   const stored = localStorage.getItem("agent-workstation-theme");
   return stored === "light" || stored === "dark"
@@ -67,14 +66,41 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function chatStatus(chat: WorkstationSession | undefined): { label: string; tone: ChatTone } | undefined {
+  if (!chat) return;
+  const waiting = chat.messages.filter((message) => message.question?.status === "waiting").length;
+  if (waiting) return { label: waiting === 1 ? "1 question needs you" : `${waiting} questions need you`, tone: "warning" };
+  const workflow = chat.workflow;
+  switch (workflow?.stage) {
+    case "plan_review": return { label: "Awaiting plan approval", tone: "warning" };
+    case "planning":
+    case "execution":
+    case "integration":
+    case "review": return { label: "Work in progress", tone: "active" };
+    case "verification": {
+      const approval = chat.approvals?.find(({ id }) => id === workflow.checkApprovalId);
+      if (approval?.status === "pending") return { label: "Awaiting command approval", tone: "warning" };
+      const localPassed = workflow.checks.some((check) => check.commit === workflow.review?.commit &&
+        check.kind === "local" && (check.status === "passed" || check.status === "waived"));
+      return localPassed && workflow.request.previewFile
+        ? { label: "Browser check needed", tone: "warning" }
+        : { label: "Ready for verification", tone: "active" };
+    }
+    case "blocked": return { label: "Needs attention", tone: "warning" };
+    case "completed": return { label: "Completed", tone: "success" };
+    case "completed_with_waiver": return { label: "Completed with waiver", tone: "warning" };
+  }
+  if (chat.conversation?.status === "running") return { label: "Orchestrator is working", tone: "active" };
+}
+
 export function WorkspaceApp(
   { onOpenDesignPreview }: { onOpenDesignPreview: () => void },
 ) {
   const [state, setState] = useState<WorkspaceState | null>(null);
-  const [pane, setPane] = useState<Pane>({ kind: "chat" });
+  const [requestedPane, setPane] = useState<Pane>({ kind: "chat" });
   const [theme, setTheme] = useState<Theme>(currentTheme);
   const [rightOpen, setRightOpen] = useState(true);
-  const [rightWidth, setRightWidth] = useState(330);
+  const [rightWidth, setRightWidth] = useState(324);
   const [layoutLoaded, setLayoutLoaded] = useState(false);
   const [tree, setTree] = useState<ProjectTree | null>(null);
   const [file, setFile] = useState<ProjectFile | null>(null);
@@ -83,10 +109,14 @@ export function WorkspaceApp(
   const [activeTerminal, setActiveTerminal] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [sending, setSending] = useState(false);
+  const [reply, setReply] = useState<{ sessionId: string; questionId: string } | null>(null);
   const [streaming, setStreaming] = useState<Record<string, string>>({});
   const [search, setSearch] = useState("");
+  const [providerControls, setProviderControls] = useState<ProviderControls>();
+  const [modelDraft, setModelDraft] = useState<{ sessionId: string | null; selection: ProviderSelection }>();
   const resizeStart = useRef<{ x: number; width: number } | null>(null);
   const noticeTimer = useRef<number | undefined>(undefined);
+  const chatInput = useRef<HTMLTextAreaElement>(null);
 
   const project = state?.projects.find((item) =>
     item.id === state.activeProjectId
@@ -94,10 +124,48 @@ export function WorkspaceApp(
   const chat = state?.sessions.find((item) =>
     item.id === state.activeSessionId
   );
+  const references = useMemo(() => {
+    if (!project?.path) return null;
+    const roots = [chat?.worktreePath, chat?.checkout?.path, project.path].filter(
+      (root): root is string => Boolean(root),
+    );
+    return {
+      roots,
+      openPath: (path: string) => setPane((current) => ({
+        kind: "file",
+        path,
+        back: current.kind === "specialist" || current.kind === "workflow" ? current : undefined,
+      })),
+    };
+  }, [project?.path, chat?.worktreePath, chat?.checkout?.path]);
   const projectId = project?.id ?? null;
   const sessionId = chat?.id ?? null;
+  const pane: Pane = requestedPane.kind === "combined-diff" && requestedPane.sessionId !== sessionId
+    ? { kind: "chat" } : requestedPane;
   const conversation = chat?.conversation;
+  const selection = modelDraft?.sessionId === sessionId ? modelDraft.selection : conversation?.selection;
   const workflow = chat?.workflow;
+  const headingStatus = chatStatus(chat);
+  const inspectingAgent = pane.kind === "specialist" || (pane.kind === "workflow" && Boolean(pane.agentId));
+  const workflowRunning = Boolean(workflow && ["planning", "execution", "integration", "review"].includes(workflow.stage));
+  const mentions = specialistRoles.flatMap((role) => {
+    const existing = chat?.specialists?.find((agent) => agent.role === role);
+    const working = workflow?.agents.filter((agent) =>
+      agent.role === role && (agent.status === "running" || agent.status === "waiting")) ?? [];
+    if (working.length) return working.map((agent) => ({
+      role,
+      name: specialistLabel(role),
+      status: agent.status === "waiting" ? "Waiting for a reply" : agent.task,
+      workflowAgentId: agent.id,
+    }));
+    const status = existing?.status === "running" || existing?.status === "waiting" ? "Busy · message queues"
+      : existing?.status === "idle" && existing.threadId ? "Active"
+      : "Starts on send";
+    return [{ role, name: specialistLabel(role), status }];
+  });
+  const replyQuestion = reply?.sessionId === sessionId
+    ? chat?.messages.find((message) => message.id === reply.questionId)
+    : undefined;
   const gitStatus = project?.gitState === "none"
     ? "Git not initialized"
     : project?.gitState === "unborn" ? "Git has no commits" : null;
@@ -124,6 +192,47 @@ export function WorkspaceApp(
       mainTerminals[0];
   const emptyChat = !chat || (!chat.messages.length && !workflow);
   const chatMode = chat?.mode ?? "auto";
+  const commands = composerCommandOptions({
+    hasProject: Boolean(project),
+    mode: chatMode,
+    orchestratorBusy: providerBusy,
+    workflow: workflow && {
+      stage: workflow.stage,
+      changedFiles: workflow.changedFiles.length,
+      review: workflow.review,
+      previewFile: workflow.request.previewFile,
+    },
+  }, "");
+  const focusedReply = replyQuestion?.id;
+  useEffect(() => {
+    if (focusedReply) chatInput.current?.focus();
+  }, [focusedReply]);
+  const completedTurn = conversation?.status === "completed" ? conversation.turnId : undefined;
+  useEffect(() => {
+    let cancelled = false;
+    const refresh = () => void window.workstation.getProviderControls().then((controls) => {
+      if (!cancelled) setProviderControls(controls);
+    }).catch(() => {
+      if (!cancelled) setProviderControls(undefined);
+    });
+    refresh();
+    const interval = window.setInterval(refresh, 5 * 60_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+    };
+  }, [completedTurn]);
+  const composerProvider = <ComposerProviderControls
+    controls={providerControls}
+    selection={selection}
+    locked={Boolean(chat?.messages.length)}
+    disabled={sending || Boolean(replyQuestion) || providerBusy}
+    onSelect={(value) => setModelDraft({ sessionId, selection: value })}
+  />;
+  const usageIndicator = <ComposerUsageIndicator
+    controls={providerControls}
+    context={selection?.model === conversation?.selection?.model ? conversation?.contextUsage : undefined}
+  />;
 
   function notify(message: string) {
     setNotice(message);
@@ -196,18 +305,23 @@ export function WorkspaceApp(
   }, [layoutLoaded, rightOpen, rightWidth]);
 
   useEffect(() => {
-    if (!projectId) {
-      setTree(null);
-      return;
-    }
+    setTree(null);
+    if (!projectId) return;
     let cancelled = false;
-    const refresh = () =>
-      void window.workstation.listProjectFiles(projectId).then((result) => {
+    let loading = false;
+    const refresh = async () => {
+      if (loading) return;
+      loading = true;
+      try {
+        const result = await window.workstation.listProjectFiles(projectId);
         if (!cancelled) setTree(result);
-      }).catch((error) => {
+      } catch (error) {
         if (!cancelled) notify(errorText(error));
-      });
-    refresh();
+      } finally {
+        loading = false;
+      }
+    };
+    void refresh();
     const timer = window.setInterval(refresh, 5000);
     return () => {
       cancelled = true;
@@ -346,31 +460,78 @@ export function WorkspaceApp(
       notify(errorText(error));
     }
   }
-  async function sendMessage({ text }: { text: string; files: File[] }) {
-    if (sending) return;
+  async function sendMessage({ text, files, recipient, command }: { text: string; files: File[]; recipient?: MentionTarget; command?: ComposerCommand }) {
+    if (sending) return false;
     setSending(true);
     try {
-      if (sessionId && conversation?.question) {
-        await window.workstation.answerProvider(
-          sessionId,
-          conversation.question.id,
-          text,
-        );
-        return;
+      if (command) {
+        if (recipient || files.length || replyQuestion) throw new Error("Send commands from a standalone chat draft.");
+        const selected = selectedComposerCommand(text, command.id);
+        if (!selected || selected.argument !== command.argument) throw new Error("Choose a command from the slash menu.");
+        const option = commands.find(({ id }) => id === command.id);
+        if (!option || option.disabledReason) throw new Error(option?.disabledReason ?? "This command is unavailable.");
+        if (command.id === "plan") {
+          if (!command.argument) throw new Error("Describe the change after /plan.");
+          text = `Please propose a plan for this project change. Wait for approval before making changes.\n\n${command.argument}`;
+        } else {
+          if (!sessionId) throw new Error("Choose a chat first.");
+          if (command.id === "preview") await window.workstation.openWorkflowPreview(sessionId);
+          if (command.id === "diff") {
+            const diff = await window.workstation.workflowDiff(sessionId);
+            setPane((current) => current.kind === "chat" ? { kind: "combined-diff", sessionId, text: diff } : current);
+          }
+          if (command.id === "verify") {
+            const anchor = ["verification-approval", "verification-review", "verification-actions"]
+              .map((section) => document.getElementById(`${section}-${sessionId}`))
+              .find((section) => section !== null);
+            if (!anchor) throw new Error("Verification details are not available yet.");
+            anchor.scrollIntoView({ block: "start" });
+            anchor.focus({ preventScroll: true });
+          }
+          return true;
+        }
       }
-      if (sessionId && workflow?.question) {
-        await window.workstation.answerWorkflow(sessionId, workflow.question.id, text);
-        return;
+      if (sessionId && reply?.sessionId === sessionId) {
+        if (files.length) throw new Error("Remove attachments before replying to this question.");
+        if (replyQuestion?.question?.status !== "waiting") {
+          throw new Error("This question is closed. Cancel the reply to send your draft as a new message.");
+        }
+        const questionId = replyQuestion.id;
+        if (chat?.specialists?.some((agent) => agent.id === replyQuestion.agentId)) {
+          await window.workstation.answerSpecialist(sessionId, questionId, text);
+        } else if (replyQuestion.agentId) {
+          await window.workstation.answerWorkflow(sessionId, questionId, text);
+        } else {
+          await window.workstation.answerProvider(sessionId, questionId, text);
+        }
+        setReply((current) => current === reply ? null : current);
+        return true;
       }
+      if (!recipient && conversation?.question) {
+        throw new Error("Select Reply on the open question to answer it.");
+      }
+      if (!recipient && conversation?.status === "running") {
+        throw new Error("The Orchestrator is responding. You can still mention a specialist.");
+      }
+      if (recipient?.workflowAgentId && sessionId) {
+        if (files.length) throw new Error("Remove attachments before messaging this live workflow turn.");
+        setState(await window.workstation.messageWorkflowAgent(sessionId, recipient.workflowAgentId, text));
+        return true;
+      }
+      const attachments = await readChatFiles(files);
       let id = sessionId;
       if (!id) {
         const created = await window.workstation.createSession(projectId);
         id = created.activeSessionId;
       }
       if (!id) throw new Error("Could not create the chat.");
-      setState(await window.workstation.sendToProvider(id, text));
+      setState(await (recipient
+        ? window.workstation.sendToSpecialist(id, recipient.role, text, attachments, selection)
+        : window.workstation.sendToProvider(id, text, attachments, selection)));
+      return true;
     } catch (error) {
       notify(errorText(error));
+      return false;
     } finally {
       setSending(false);
     }
@@ -508,6 +669,16 @@ export function WorkspaceApp(
           >
             ⑂
           </button>
+          <button className="app-rail-item" aria-label="Open a new terminal" title="Open a new terminal"
+            onClick={() => void addTerminal()}>
+            ＋
+          </button>
+          <button className="app-rail-item" aria-label={rightOpen ? "Hide workspace panel" : "Show workspace panel"}
+            title={rightOpen ? "Hide workspace panel" : "Show workspace panel"}
+            aria-controls="workspace-rail" aria-expanded={rightOpen}
+            onClick={() => setRightOpen((open) => !open)}>
+            ◫
+          </button>
           <button
             className="app-rail-item"
             aria-label="Settings"
@@ -642,8 +813,15 @@ export function WorkspaceApp(
           </div>
         </aside>
 
-        <main className="chat-pane" aria-label="Main workspace">
-          <header className="chat-header">
+        <main className="chat-pane paper-chat-pane" data-paper-view={pane.kind === "chat" || inspectingAgent ? "chat" : undefined} aria-label="Main workspace">
+          <ChatReferences.Provider value={references}>
+          {!inspectingAgent && <header className={pane.kind === "chat" ? "chat-header paper-shared-header" : "chat-header"}>
+            {pane.kind === "chat" ? (
+              <div className="paper-channel-title">
+                <Hash className="paper-chat-icon" aria-hidden="true" />
+                <h1>{chat?.title ?? "New chat"}</h1>
+              </div>
+            ) : (
             <div className="chat-title-line">
               <span className="chat-provider" title="Uses your signed-in Codex CLI">
                 Codex
@@ -658,7 +836,24 @@ export function WorkspaceApp(
                 {branchLabel}
               </code>
             </div>
+            )}
             <div className="pane-header-actions">
+              {pane.kind === "chat" && headingStatus && (
+                chat && workflowRunning ? (
+                  <details className="paper-run-controls">
+                    <summary aria-label={`${headingStatus.label}, run controls`}><ChatStatus tone={headingStatus.tone}>{headingStatus.label}</ChatStatus></summary>
+                    <div className="paper-run-controls-menu">
+                      <strong>Run controls</strong>
+                      <p className="paper-chat-muted">Stopping interrupts current work and keeps the chat history.</p>
+                      <button type="button" className="paper-chat-button" data-tone="danger"
+                        onClick={() => void window.workstation.stopWorkflow(chat.id).then(setState)
+                          .catch((error) => notify(errorText(error)))}>
+                        Stop workflow
+                      </button>
+                    </div>
+                  </details>
+                ) : <ChatStatus tone={headingStatus.tone}>{headingStatus.label}</ChatStatus>
+              )}
               {mainTerminals.length > 0 && pane.kind !== "terminal" && (
                 <button
                   className="running-terminals-button"
@@ -680,29 +875,11 @@ export function WorkspaceApp(
                     }`}
                 </button>
               )}
-              <button
-                className="new-terminal-button"
-                aria-label="Open a new terminal"
-                title="Open a new terminal"
-                onClick={() => void addTerminal()}
-              >
-                ＋
-              </button>
-              <button
-                className="rail-toggle"
-                aria-label={rightOpen
-                  ? "Hide workspace panel"
-                  : "Show workspace panel"}
-                aria-controls="workspace-rail"
-                aria-expanded={rightOpen}
-                onClick={() => setRightOpen((open) => !open)}
-              >
-                ◫
-              </button>
             </div>
-          </header>
+          </header>}
 
-          {pane.kind === "chat" && (emptyChat
+          <div className="workspace-chat-layout" hidden={pane.kind !== "chat"}>
+          {emptyChat
             ? (
               <section className="scenario-view pane-view">
                 <div className="new-chat-shell is-empty">
@@ -711,18 +888,19 @@ export function WorkspaceApp(
                       {project ? "What would you like to build?" : "What would you like to ask?"}
                     </h2>
                     <PromptInput
+                      key={sessionId ?? "new"}
+                      appearance="paper"
+                      usageIndicator={usageIndicator}
                       onSubmit={sendMessage}
+                      mentionOptions={mentions}
+                      commandOptions={commands}
                       disabled={sending}
-                      attachments={false}
+                      attachmentAccept={attachmentAccept}
                       placeholder={project ? "Describe the work…" : "Ask anything…"}
                       className="new-chat-prompt"
                       toolbar={
                         <>
-                          <ModelSelector
-                            models={models}
-                            value="codex"
-                            className="new-chat-model-selector"
-                          />
+                          {composerProvider}
                           <select
                             aria-label="Project"
                             title={project?.path ?? "No project"}
@@ -749,14 +927,6 @@ export function WorkspaceApp(
                             <option value="auto">Auto</option>
                             <option value="ask">Ask</option>
                           </select>
-                          <Badge
-                            variant="outline"
-                            size="sm"
-                            className="live-context-badge"
-                            title="Provider usage is not available yet"
-                          >
-                            Context unavailable
-                          </Badge>
                         </>
                       }
                     />
@@ -767,56 +937,144 @@ export function WorkspaceApp(
             : (
               <>
                 <section className="main-view pane-view">
-                  <Conversation className="live-conversation">
-                    <ConversationContent className="live-conversation-content">
-                      {chat.messages.map((item) => (
-                        <Message
-                          key={item.id}
-                          from={item.role === "user" ? "user" : "assistant"}
-                          className={item.role === "user"
-                            ? "live-user-message"
-                            : "live-agent-message"}
-                        >
-                          <MessageContent
-                            className={item.role === "user"
-                              ? "live-user-content"
-                              : "live-agent-content"}
-                          >
-                            {item.question && (
-                              <strong className="chat-question-label">
-                                {item.question.speaker ? roleLabel(item.question.speaker) : "Codex"} asks
-                                {item.question.status === "answered" && " · Answered"}
-                                {item.question.status === "closed" && " · Closed"}
-                              </strong>
+                  <Conversation className="live-conversation paper-chat-scroll">
+                    <ConversationContent className="paper-chat-lane paper-chat-transcript">
+                      {chat.messages.map((item) => {
+                        if (item.workflow) {
+                          const card = (
+                            <WorkflowTranscriptItem
+                              key={item.id}
+                              message={item}
+                              chat={chat}
+                              gitState={project?.gitState}
+                              onState={setState}
+                              onAgent={(agentId) => setPane({ kind: "workflow", agentId })}
+                              onDiff={() => void window.workstation.workflowDiff(chat.id)
+                                .then((text) => setPane({ kind: "combined-diff", sessionId: chat.id, text }))
+                                .catch((error) => notify(errorText(error)))}
+                            />
+                          );
+                          const section = item.id === workflow?.reviewMessageId ? "verification-review"
+                            : item.workflow.kind === "local_approval" && workflow && item.workflow.approvalId === workflow.checkApprovalId &&
+                              chat.approvals?.some((item) => item.id === workflow.checkApprovalId && item.status === "pending")
+                              ? "verification-approval" : undefined;
+                          return section ? (
+                            <div key={item.id} id={`${section}-${chat.id}`} tabIndex={-1} aria-label="Verification checks" className="verification-command-anchor">
+                              {card}
+                            </div>
+                          ) : card;
+                        }
+                        const original = item.replyTo
+                          ? chat.messages.find((message) => message.id === item.replyTo)
+                          : undefined;
+                        const workflowAuthor = item.agentId
+                          ? workflow?.agents.find((agent) => agent.id === item.agentId)
+                          : undefined;
+                        const author = workflowAuthor ?? chat.specialists?.find((agent) => agent.id === item.agentId);
+                        const recipient = chat.specialists?.find((agent) => agent.id === item.recipientId);
+                        const workflowRecipient = workflow?.agents.find((agent) => agent.id === item.recipientId);
+                        if (item.role === "system") return <ChatEvent key={item.id}>{item.text}</ChatEvent>;
+                        const question = item.question;
+                        const role = question?.speaker ?? author?.role ?? "orchestrator";
+                        const target = recipient ?? workflowRecipient;
+                        const selected = replyQuestion?.id === item.id;
+                        const agentId = workflowAuthor?.id ?? workflowRecipient?.id ?? recipient?.id ?? author?.id;
+                        const activityPane = workflowAuthor || workflowRecipient ? "workflow" : "specialist";
+                        const edit = workflowAuthor?.activity?.find((event) =>
+                          item.editActivityId ? event.id === item.editActivityId : event.title.startsWith("Edited "));
+                        const failed = item.delivery?.status === "failed" || item.delivery?.status === "stopped";
+                        const stateLabel = item.delivery?.status === "starting" ? "Starting specialist"
+                          : item.delivery?.status === "queued" ? "Queued"
+                          : failed ? item.delivery?.status === "failed" ? "Delivery failed" : "Stopped"
+                          : undefined;
+                        const content = (
+                          <>
+                            {original?.question && <div className="paper-chat-mention">Reply to {roleLabel(original.question.speaker ?? "orchestrator")}</div>}
+                            {target && !original?.question && <span className="paper-chat-mention">@{specialistLabel(target.role)}{" "}</span>}
+                            {item.role === "assistant" ? <AssistantMessage text={item.text} /> : item.text}
+                            <MessageAttachments attachments={item.attachments} />
+                          </>
+                        );
+                        const openActivity = () => {
+                          if (agentId) setPane({ kind: activityPane, agentId });
+                        };
+                        return (
+                          <ChatRow key={item.id} role={role} mine={item.role === "user"} at={item.createdAt}
+                            card={Boolean(question || edit || (item.role === "assistant" && target) || failed)}
+                            onActivity={author && !question && !edit ? openActivity : undefined}
+                            status={stateLabel && !failed && <ChatStatus tone="active">{stateLabel}</ChatStatus>}>
+                            {question ? (
+                              <>
+                                <div className="paper-chat-card-heading">
+                                  <strong>Question for you</strong>
+                                  <ChatStatus tone={question.status === "waiting" ? "warning" : question.status === "answered" ? "success" : "neutral"}>
+                                    {question.status === "waiting" ? "Needs reply" : question.status === "answered" ? "Answered" : "Closed"}
+                                  </ChatStatus>
+                                </div>
+                                <div>{content}</div>
+                                {question.status === "waiting" && (
+                                  <div className="paper-chat-actions">
+                                    <button type="button" className="paper-chat-button"
+                                      data-tone={selected ? "primary" : undefined}
+                                      aria-label={`Reply to ${roleLabel(role)}`}
+                                      aria-pressed={selected}
+                                      onClick={() => setReply({ sessionId: chat.id, questionId: item.id })}>
+                                      {selected ? "Replying…" : `Reply to ${roleLabel(role)}`}
+                                    </button>
+                                  </div>
+                                )}
+                              </>
+                            ) : edit ? (
+                              <>
+                                <strong className="paper-chat-card-title">Changes made</strong>
+                                <div>{content}</div>
+                                <div className="paper-chat-actions">
+                                  <button type="button" className="paper-chat-button" data-tone="primary" onClick={openActivity}>View activity</button>
+                                  <button type="button" className="paper-chat-button" onClick={() =>
+                                    setPane({ kind: "combined-diff", sessionId: chat.id, text: edit.output })}>View diff</button>
+                                </div>
+                              </>
+                            ) : (
+                              <>
+                                <div>{content}</div>
+                                {failed && (
+                                  <>
+                                    <div className="paper-chat-card-heading"><ChatStatus tone="danger">{stateLabel}</ChatStatus></div>
+                                    {item.delivery?.detail && <small className="paper-chat-muted">{item.delivery.detail}</small>}
+                                  </>
+                                )}
+                                {(failed || (agentId && !author)) && (
+                                  <div className="paper-chat-actions">
+                                    {failed && <button type="button" className="paper-chat-button"
+                                      onClick={() => void window.workstation.retrySpecialistMessage(chat.id, item.id)
+                                        .then(setState).catch((error) => notify(errorText(error)))}>
+                                      Retry delivery
+                                    </button>}
+                                    {agentId && !author && <button type="button" className="paper-chat-button" onClick={openActivity}>View activity</button>}
+                                  </div>
+                                )}
+                              </>
                             )}
-                            {item.text}
-                          </MessageContent>
-                        </Message>
-                      ))}
-                      {providerBusy && streaming[chat.id] && (
-                        <Message
-                          from="assistant"
-                          className="live-agent-message"
-                        >
-                          <MessageContent className="live-agent-content">
-                            {streaming[chat.id]}
-                          </MessageContent>
-                        </Message>
-                      )}
-                      {workflow && (
-                        <WorkflowPane
+                          </ChatRow>
+                        );
+                      })}
+                      {providerBusy && streaming[chat.id] && <ChatRow><AssistantMessage text={streaming[chat.id]} /></ChatRow>}
+                      {workflow && (workflow.review && !workflow.reviewMessageId ? (
+                        <div id={`verification-actions-${chat.id}`} tabIndex={-1} aria-label="Verification checks" className="verification-command-anchor">
+                          <WorkflowTranscriptActions chat={chat} gitState={project?.gitState} onState={setState} />
+                        </div>
+                      ) : (
+                        <WorkflowTranscriptActions
                           key={chat.id}
                           chat={chat}
                           gitState={project?.gitState}
-                          embedded
-                          onBack={() => setPane({ kind: "chat" })}
                           onState={setState}
                         />
-                      )}
+                      ))}
                     </ConversationContent>
                   </Conversation>
                 </section>
-                <div className="component-composer">
+                <div className="component-composer paper-chat-composer">
                   {conversation && conversation.status !== "completed" && (
                     <div className="provider-turn-status" role="status">
                       <span>
@@ -853,27 +1111,63 @@ export function WorkspaceApp(
                     </div>
                   )}
                   <PromptInput
+                    key={chat.id}
+                    appearance="paper"
+                    usageIndicator={usageIndicator}
                     onSubmit={sendMessage}
-                    disabled={sending || conversation?.status === "running"}
-                    attachments={false}
-                    placeholder={conversation?.question || workflow?.question
+                    mentionOptions={mentions}
+                    commandOptions={commands}
+                    disabled={sending}
+                    inputRef={chatInput}
+                    attachments={!replyQuestion}
+                    attachmentAccept={attachmentAccept}
+                    placeholder={replyQuestion
                       ? "Answer the question…"
-                      : project ? "Message the orchestrator…" : "Message Codex…"}
+                      : `Message #${chat.title.toLowerCase().trim().replace(/\s+/g, "-")}`}
+                    replyContext={replyQuestion?.question && (
+                      <div className="chat-reply-context">
+                        <span>
+                          <strong>Replying to {replyQuestion.question.speaker ? roleLabel(replyQuestion.question.speaker) : "Codex"}</strong>
+                          <small>{replyQuestion.question.status === "waiting" ? <AssistantProse text={replyQuestion.text} /> : "Question closed"}</small>
+                        </span>
+                        <button
+                          type="button"
+                          className="back-button"
+                          onClick={() => { setReply(null); chatInput.current?.focus(); }}
+                        >
+                          Cancel reply
+                        </button>
+                      </div>
+                    )}
                     className="workstation-prompt-input"
-                    toolbar={<span className="composer-context-label">{project?.name ?? "No project"}</span>}
+                    toolbar={composerProvider}
                   />
                 </div>
               </>
-            ))}
+            )}
+          </div>
+
+          {pane.kind === "combined-diff" && (
+            <section className="workflow-combined-diff file-view pane-view" aria-label="Combined changes">
+              <div className="file-view-header">
+                <button type="button" className="back-button" onClick={() => setPane({ kind: "chat" })}>← Main chat</button>
+                <span className="agent-view-divider" />
+                <strong>Combined changes</strong>
+              </div>
+              <pre className="workflow-combined-diff-content overflow-auto whitespace-pre px-6 py-5 text-sm" tabIndex={0}>
+                {pane.text || "No combined changes for this revision."}
+              </pre>
+            </section>
+          )}
 
           {pane.kind === "file" && (
             <section className="file-view pane-view">
               <div className="file-view-header">
                 <button
                   className="back-button"
-                  onClick={() => setPane({ kind: "chat" })}
+                  onClick={() => setPane(pane.back ?? { kind: "chat" })}
                 >
-                  ← Main chat
+                  {pane.back ? "← Agent activity" : "← Main chat"}
                 </button>
                 <span className="agent-view-divider" />
                 <div className="file-heading">
@@ -998,13 +1292,19 @@ export function WorkspaceApp(
           )}
           {pane.kind === "workflow" && (
             <WorkflowPane
-              key={chat?.id}
+              key={pane.agentId ?? chat?.id}
               chat={chat}
               gitState={project?.gitState}
               agentId={pane.agentId}
               onState={setState}
               onBack={() => setPane({ kind: "chat" })}
             />
+          )}
+          {pane.kind === "specialist" && chat && chat.specialists?.map((agent) =>
+            agent.id === pane.agentId && (
+              <SpecialistActivityPane key={agent.id} chat={chat} agent={agent} onState={setState}
+                onBack={() => setPane({ kind: "chat" })} />
+            )
           )}
           {pane.kind === "activity" && (
             <section className="activity-view pane-view">
@@ -1031,6 +1331,7 @@ export function WorkspaceApp(
               </div>
             </section>
           )}
+          </ChatReferences.Provider>
         </main>
 
         <aside

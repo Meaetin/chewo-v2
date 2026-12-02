@@ -1,3 +1,7 @@
+import type { SpecialistRole } from "./agent-roster";
+import type { ChatImage } from "./chat-attachments";
+import type { ProviderContextUsage, ProviderControls, ProviderSelection } from "./provider-controls";
+
 export type ProjectGitState = "none" | "unborn" | "ready";
 
 export type Project = {
@@ -9,12 +13,26 @@ export type Project = {
   gitState?: ProjectGitState;
 };
 
+export type ChatAttachment = { name: string; text: string; kind?: never } |
+  ({ name: string; kind: "image" } & ChatImage);
+
 export type Message = {
   id: string;
   role: "user" | "assistant" | "system";
+  agentId?: string;
+  editActivityId?: string;
+  recipientId?: string;
+  delivery?: { status: "queued" | "starting" | "delivered" | "failed" | "stopped"; detail?: string };
+  attachments?: ChatAttachment[];
+  providerSelection?: ProviderSelection;
   text: string;
   createdAt: string;
-  question?: { status: "waiting" | "answered" | "closed"; speaker?: string };
+  replyTo?: string;
+  workflow?: WorkflowChatItem;
+  question?: {
+    status: "waiting" | "answered" | "closed";
+    speaker?: string;
+  };
 };
 
 export type TaskRecord = {
@@ -76,12 +94,17 @@ export type CheckoutPreview = {
   dirty: boolean;
   files: SnapshotFile[];
   omitted: number;
+  requiredFiles: string[];
 };
+export type CheckoutReview = { id: string; preview: CheckoutPreview };
 export type CheckoutSelection = {
   id: string;
   choice: "commit" | "snapshot";
   files: string[];
 };
+export type WorkflowPlanApproval =
+  | { kind: "approved"; state: WorkspaceState }
+  | { kind: "checkout_review_required"; checkout: CheckoutReview };
 export type ApprovalScope = {
   action:
     | "dependency_install"
@@ -123,6 +146,7 @@ export type WorkstationSession = {
   branchName: string | null;
   worktreePath: string | null;
   messages: Message[];
+  specialists?: SpecialistThread[];
   tasks: TaskRecord[];
   audit: AuditEvent[];
   createdAt: string;
@@ -132,6 +156,24 @@ export type WorkstationSession = {
   approvals?: ActionApproval[];
   conversation?: ProviderConversation;
   workflow?: WorkflowRecord;
+};
+
+export type SpecialistThread = {
+  id: string;
+  role: SpecialistRole;
+  status: "idle" | "running" | "waiting" | "failed" | "stopped";
+  threadId?: string;
+  questionTools?: boolean;
+  activeMessageId?: string;
+  activity?: AgentActivityEvent[];
+};
+
+export type AgentActivityEvent = {
+  id: string;
+  title: string;
+  status: "completed" | "failed";
+  output: string;
+  at: string;
 };
 
 export type WritingAssignment = {
@@ -170,10 +212,11 @@ export type WorkflowAgent = {
   role: string;
   task: string;
   taskId?: string;
-  status: "running" | "waiting" | "done" | "failed";
+  status: "running" | "waiting" | "done" | "failed" | "stopped";
   threadId?: string;
   turnId?: string;
   transcript: string[];
+  activity?: AgentActivityEvent[];
 };
 export type ChangedPath = {
   path: string;
@@ -187,25 +230,41 @@ export type WorkflowCheck = {
   evidence: string;
   at: string;
 };
+export type PlanRevision = {
+  note: string;
+  criteria: string[];
+  at: string;
+  contract?: string;
+  contractCommit?: string;
+  projectBase?: string;
+  plannedHead?: string;
+  folderBase?: string;
+  retryReason?: string;
+};
+export type WorkflowReview = { commit: string; blocking: string[]; summary: string };
+export type WorkflowChatItem =
+  | { kind: "plan"; revision: PlanRevision; request: WorkflowRequest; directRoot?: string }
+  | { kind: "plan_approved" | "plan_declined" | "plan_changes_requested"; planId?: string }
+  | { kind: "assignment"; taskId: string; assignee: string }
+  | { kind: "review"; review: WorkflowReview }
+  | { kind: "local_approval"; approvalId: string }
+  | { kind: "check"; check: WorkflowCheck; index: number }
+  | { kind: "completion"; report: string; evidenceIndexes: number[] }
+  | { kind: "blocked" | "stopped" | "local_approved" | "agent_stopped" };
 export type WorkflowRecord = {
   request: WorkflowRequest;
   stage: WorkflowStage;
-  revisions: {
-    note: string;
-    criteria: string[];
-    at: string;
-    contract?: string;
-    contractCommit?: string;
-    projectBase?: string;
-    plannedHead?: string;
-    folderBase?: string;
-  }[];
+  revisions: PlanRevision[];
+  planMessageId?: string;
+  sourceMessageId?: string;
+  sourceFiles?: string[];
+  replaceCheckout?: boolean;
+  reviewMessageId?: string;
   agents: WorkflowAgent[];
-  question?: { id: string; agentId: string; text: string };
   changedFiles: ChangedPath[];
   checkApprovalId?: string;
   checks: WorkflowCheck[];
-  review?: { commit: string; blocking: string[]; summary: string };
+  review?: WorkflowReview;
   direct?: { root: string; revision?: string; diff?: string };
   detail?: string;
   report?: string;
@@ -215,6 +274,10 @@ export type ProviderConversation = {
   threadId?: string;
   turnId?: string;
   projectTools?: boolean;
+  rosterTools?: boolean;
+  sharedThrough?: string;
+  selection?: ProviderSelection;
+  contextUsage?: ProviderContextUsage;
   status: "running" | "waiting" | "completed" | "cancelled" | "failed";
   question?: { id: string; text: string };
   detail?: string;
@@ -245,7 +308,14 @@ export type WorkspaceState = {
   ui: { rightOpen: boolean; rightWidth: number };
 };
 
-export type FileNode = { name: string; children?: FileNode[] };
+export type FileStatus =
+  | "untracked" | "added" | "modified" | "deleted" | "renamed" | "copied"
+  | "conflicted";
+export type FileNode = {
+  name: string;
+  children?: FileNode[];
+  status?: FileStatus | "mixed";
+};
 export type ProjectTree = {
   tree: FileNode[];
   truncated: boolean;
@@ -276,7 +346,12 @@ export interface WorkstationBridge {
   configureNewChat(sessionId: string, projectId: string | null, mode: "auto" | "ask"): Promise<WorkspaceState>;
   selectSession(sessionId: string): Promise<WorkspaceState>;
   addUserMessage(sessionId: string, text: string): Promise<WorkspaceState>;
-  sendToProvider(sessionId: string, text: string): Promise<WorkspaceState>;
+  getProviderControls(): Promise<ProviderControls>;
+  sendToProvider(sessionId: string, text: string, attachments?: ChatAttachment[], selection?: ProviderSelection): Promise<WorkspaceState>;
+  sendToSpecialist(sessionId: string, role: SpecialistRole, text: string, attachments?: ChatAttachment[], selection?: ProviderSelection): Promise<WorkspaceState>;
+  answerSpecialist(sessionId: string, questionId: string, text: string): Promise<void>;
+  retrySpecialistMessage(sessionId: string, messageId: string): Promise<WorkspaceState>;
+  stopSpecialist(sessionId: string, agentId: string): Promise<WorkspaceState>;
   retryProvider(sessionId: string): Promise<WorkspaceState>;
   cancelProvider(sessionId: string): Promise<void>;
   answerProvider(
@@ -295,9 +370,12 @@ export interface WorkstationBridge {
     sessionId: string,
     revision: string,
     checkout?: CheckoutSelection,
-  ): Promise<WorkspaceState>;
+  ): Promise<WorkflowPlanApproval>;
   declineWorkflowPlan(sessionId: string): Promise<WorkspaceState>;
+  requestPlanChanges(sessionId: string, revision: string, feedback: string): Promise<WorkspaceState>;
   stopWorkflow(sessionId: string): Promise<WorkspaceState>;
+  stopWorkflowAgent(sessionId: string, agentId: string): Promise<WorkspaceState>;
+  messageWorkflowAgent(sessionId: string, agentId: string, text: string): Promise<WorkspaceState>;
   reviseWorkflowContract(
     sessionId: string,
     contract: string,
@@ -329,7 +407,7 @@ export interface WorkstationBridge {
   updateLayout(rightOpen: boolean, rightWidth: number): Promise<WorkspaceState>;
   previewCheckout(
     sessionId: string,
-  ): Promise<{ id: string; preview: CheckoutPreview }>;
+  ): Promise<CheckoutReview>;
   startCheckout(
     sessionId: string,
     previewId: string,

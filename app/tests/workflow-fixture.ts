@@ -156,6 +156,7 @@ export async function createWorkflowFixture(
     sessionId,
     store,
     worktrees,
+    roles,
     service,
     worktree,
     cleanup: () => rm(root!, { recursive: true, force: true }),

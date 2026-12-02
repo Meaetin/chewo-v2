@@ -5,6 +5,15 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { promisify } from "node:util";
+import type { ImageMimeType } from "../src/shared/chat-attachments";
+import type {
+  ProviderContextUsage,
+  ProviderControls,
+  ProviderModel,
+  ProviderRateLimitWindow,
+  ProviderRateLimits,
+  ProviderSelection,
+} from "../src/shared/provider-controls";
 
 type ObjectValue = Record<string, unknown>;
 type RpcId = string | number;
@@ -34,6 +43,18 @@ export function rejectCredential(text: string, description: string): void {
   if (safeText(text, text.length) !== text) {
     throw new Error(`${description} contains a credential-like value. Remove it before sharing with Codex.`);
   }
+}
+
+export function validateProviderSelection(value: unknown): ProviderSelection | undefined {
+  if (value === undefined) return;
+  const { model, effort } = object(value);
+  if (typeof model !== "string" || !model || model.length > 120 ||
+    (effort !== undefined && (typeof effort !== "string" || effort.length > 40))) {
+    throw new Error("Choose a supported model and reasoning effort.");
+  }
+  rejectCredential(model, "The model name");
+  if (effort) rejectCredential(effort, "The reasoning effort");
+  return { model, effort };
 }
 
 async function binary(): Promise<string> {
@@ -163,7 +184,7 @@ class RpcClient {
     this.child.stdin.write(JSON.stringify(value) + "\n");
   }
 
-  request(method: string, params: unknown = {}): Promise<ObjectValue> {
+  request(method: string, params: unknown = {}, timeoutMs = 20_000): Promise<ObjectValue> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const end = () => {
@@ -173,7 +194,7 @@ class RpcClient {
       const timer = setTimeout(() => {
         end();
         reject(new Error(`Codex timed out on ${method}.`));
-      }, 20_000);
+      }, timeoutMs);
       this.pending.set(id, {
         finish: (value) => {
           end();
@@ -221,6 +242,7 @@ export type ProviderEvent =
   | { kind: "delta"; text: string }
   | { kind: "message"; text: string }
   | { kind: "progress"; detail: string }
+  | { kind: "context"; context: ProviderContextUsage }
   | { kind: "finished"; status: "completed" | "failed" | "cancelled" };
 
 export function normalizeProviderEvent(
@@ -256,6 +278,16 @@ export function normalizeProviderEvent(
   if (method === "turn/started") {
     return { kind: "progress", detail: "Codex started responding" };
   }
+  if (method === "thread/tokenUsage/updated") {
+    const { last, modelContextWindow } = object(details.tokenUsage);
+    const usedTokens = object(last).totalTokens;
+    if (
+      typeof usedTokens === "number" && Number.isSafeInteger(usedTokens) && usedTokens >= 0 &&
+      typeof modelContextWindow === "number" && Number.isSafeInteger(modelContextWindow) && modelContextWindow > 0
+    ) {
+      return { kind: "context", context: { usedTokens, contextWindow: modelContextWindow } };
+    }
+  }
   return null;
 }
 
@@ -280,12 +312,14 @@ export type ProviderTool = {
   invoke: (args: ObjectValue) => Promise<string>;
 };
 
-export type ProviderRun = {
+export type ProviderRun = ProviderSelection & {
   threadId?: string;
   prompt: string;
+  images?: readonly { mimeType: ImageMimeType; base64: string }[];
   instructions?: string;
   outputSchema?: unknown;
   started: (threadId: string, turnId: string) => Promise<void>;
+  steer?: (send: (text: string) => Promise<void>) => void;
   onEvent: (event: ProviderEvent) => void;
   ask?: (question: string) => Promise<string>;
   tools?: ProviderTool[];
@@ -295,6 +329,71 @@ export type ProviderRun = {
 export interface ConversationProvider {
   status(): Promise<{ ready: boolean; detail: string }>;
   run(input: ProviderRun): Promise<"completed" | "failed" | "cancelled">;
+}
+
+async function readModels(client: RpcClient): Promise<ProviderModel[]> {
+  const models = new Map<string, ProviderModel>();
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const result = await client.request("model/list", {
+      modelProvider: "openai",
+      includeHidden: false,
+      limit: 50,
+      ...(cursor ? { cursor } : {}),
+    });
+    if (!Array.isArray(result.data)) throw new Error("Codex did not return a model catalog.");
+    for (const entry of result.data) {
+      const model = object(entry);
+      if (model.hidden === true || typeof model.model !== "string" || !model.model || models.has(model.model)) continue;
+      const efforts = Array.isArray(model.supportedReasoningEfforts)
+        ? model.supportedReasoningEfforts.flatMap((item) => {
+          const { reasoningEffort, description } = object(item);
+          // Ultra activates Codex's own delegation. The workstation manages its roster itself.
+          return typeof reasoningEffort === "string" && reasoningEffort && reasoningEffort !== "ultra"
+            ? [{ id: reasoningEffort, description: safeText(description, 250) }]
+            : [];
+        })
+        : [];
+      const defaultEffort = efforts.find(({ id }) => id === model.defaultReasoningEffort)?.id;
+      models.set(model.model, {
+        id: model.model,
+        label: safeText(model.displayName, 120) || safeText(model.model, 120),
+        isDefault: model.isDefault === true,
+        ...(Array.isArray(model.inputModalities) ? { supportsImages: model.inputModalities.includes("image") } : {}),
+        ...(defaultEffort ? { defaultEffort } : {}),
+        efforts,
+      });
+    }
+    cursor = typeof result.nextCursor === "string" ? result.nextCursor : undefined;
+    if (cursor && cursors.has(cursor)) throw new Error("Codex returned a repeated model catalog cursor.");
+    if (cursor) cursors.add(cursor);
+  } while (cursor);
+  return [...models.values()];
+}
+
+function rateLimitWindow(value: unknown): ProviderRateLimitWindow | undefined {
+  const { usedPercent, windowDurationMins, resetsAt } = object(value);
+  if (typeof usedPercent !== "number" || !Number.isFinite(usedPercent) || usedPercent < 0) return;
+  return {
+    usedPercent,
+    ...(typeof windowDurationMins === "number" && Number.isSafeInteger(windowDurationMins) && windowDurationMins > 0
+      ? { windowDurationMins }
+      : {}),
+    ...(typeof resetsAt === "number" && Number.isSafeInteger(resetsAt) && resetsAt > 0 ? { resetsAt } : {}),
+  };
+}
+
+async function readRateLimits(client: RpcClient): Promise<ProviderRateLimits | undefined> {
+  const response = await client.request("account/rateLimits/read", {}, 4_000).catch(() => undefined);
+  if (!response) return;
+  const legacy = object(response.rateLimits);
+  const codex = object(response.rateLimitsByLimitId).codex;
+  const limits = object(codex ?? ((legacy.limitId == null || legacy.limitId === "codex") ? legacy : undefined));
+  const primary = rateLimitWindow(limits.primary);
+  const secondary = rateLimitWindow(limits.secondary);
+  if (!primary && !secondary) return;
+  return { ...(primary ? { primary } : {}), ...(secondary ? { secondary } : {}) };
 }
 
 export class CodexProvider implements ConversationProvider {
@@ -379,16 +478,27 @@ export class CodexProvider implements ConversationProvider {
     }
   }
 
+  async controls(): Promise<ProviderControls> {
+    const client = await this.connect();
+    try {
+      const [models, rateLimits] = await Promise.all([readModels(client), readRateLimits(client)]);
+      return { models, ...(rateLimits ? { rateLimits } : {}) };
+    } finally {
+      client.stop();
+    }
+  }
+
   async run(input: ProviderRun): Promise<"completed" | "failed" | "cancelled"> {
     if (input.signal.aborted) return "cancelled";
     const client = await this.connect();
     const tools = new Map(input.tools?.map((tool) => [tool.name, tool]));
     let threadId = "";
     let turnId = "";
+    let activeTurn = false;
     let interruptTimer: ReturnType<typeof setTimeout> | undefined;
     let turnTimer: ReturnType<typeof setTimeout> | undefined;
     function interrupt() {
-      if (!turnId) return;
+      if (!activeTurn || !turnId || interruptTimer) return;
       void client.request("turn/interrupt", { threadId, turnId }).catch(() =>
         client.stop()
       );
@@ -403,9 +513,10 @@ export class CodexProvider implements ConversationProvider {
       },
     );
     void done.catch(() => {});
-    client.onClose = (error) =>
+    client.onClose = (error) => {
+      activeTurn = false;
       input.signal.aborted ? resolveTurn("cancelled") : rejectTurn(error);
-    let activeTurn = false;
+    };
     client.onMessage = (rpc) => {
       if (!rpc.method) return;
       const params = object(rpc.params);
@@ -445,12 +556,26 @@ export class CodexProvider implements ConversationProvider {
       ) return;
       const event = normalizeProviderEvent(rpc.method, params);
       if (!event) return;
+      if (event.kind === "finished") activeTurn = false;
       input.onEvent(event);
       if (event.kind === "finished") resolveTurn(event.status);
     };
 
     input.signal.addEventListener("abort", interrupt);
     try {
+      if (input.signal.aborted) return "cancelled";
+      const images = input.images ?? [];
+      const hasSelection = input.model !== undefined || input.effort !== undefined;
+      const models = hasSelection || images.length ? await readModels(client) : [];
+      let selection: ProviderSelection = {};
+      if (hasSelection) {
+        const model = models.find(({ id }) => id === input.model);
+        if (!model) throw new Error("The selected Codex model is unavailable.");
+        if (input.effort !== undefined && !model.efforts.some(({ id }) => id === input.effort)) {
+          throw new Error("The selected reasoning effort is unavailable for this Codex model.");
+        }
+        selection = { model: model.id, effort: input.effort ?? model.defaultEffort };
+      }
       if (input.signal.aborted) return "cancelled";
       const options = {
         cwd: this.root,
@@ -486,25 +611,53 @@ export class CodexProvider implements ConversationProvider {
         );
       }
       if (input.signal.aborted) return "cancelled";
+      if (images.length) {
+        const activeModel = models.find(({ id }) => id === (selection.model ?? result.model));
+        if (activeModel?.supportsImages === false) {
+          throw new Error(`${activeModel.label} does not accept image attachments. Select a model that supports images.`);
+        }
+      }
       activeTurn = true;
       const started = await client.request("turn/start", {
         threadId,
         environments: [],
         approvalPolicy: "never",
         sandboxPolicy: { type: "readOnly", networkAccess: false },
-        input: [{ type: "text", text: input.prompt }],
+        input: [
+          { type: "text", text: input.prompt },
+          ...images.map(({ mimeType, base64 }) => ({
+            type: "image",
+            url: `data:${mimeType};base64,${base64}`,
+          })),
+        ],
+        ...selection,
         ...(input.outputSchema ? { outputSchema: input.outputSchema } : {}),
       });
-      const id = object(started.turn).id;
-      if (typeof id !== "string") {
+      const { id, status } = object(started.turn);
+      if (typeof id !== "string" || !id) {
         throw new Error("Codex did not return a turn ID.");
       }
       turnId = id;
       await input.started(threadId, turnId);
       if (input.signal.aborted) interrupt();
+      else if (activeTurn && status === "inProgress") {
+        input.steer?.(async (text) => {
+          if (!activeTurn || input.signal.aborted) throw new Error("This Codex turn is no longer active.");
+          const message = typeof text === "string" ? text.trim() : "";
+          if (!message || message.length > 20_000) throw new Error("Enter a steering message of up to 20,000 characters.");
+          rejectCredential(message, "The steering message");
+          const result = await client.request("turn/steer", {
+            threadId,
+            expectedTurnId: turnId,
+            input: [{ type: "text", text: message }],
+          });
+          if (result.turnId !== turnId) throw new Error("Codex did not confirm delivery to the selected turn.");
+        });
+      }
       turnTimer = setTimeout(() => client.stop(), 5 * 60_000);
       return await done;
     } finally {
+      activeTurn = false;
       input.signal.removeEventListener("abort", interrupt);
       clearTimeout(interruptTimer);
       clearTimeout(turnTimer);

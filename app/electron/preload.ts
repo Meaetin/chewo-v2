@@ -14,11 +14,14 @@ const bridge: WorkstationBridge = {
   startWorkflow: (id, request) =>
     ipcRenderer.invoke("workflow:start", id, request),
   stopWorkflow: (id) => ipcRenderer.invoke("workflow:stop", id),
+  stopWorkflowAgent: (id, agentId) => ipcRenderer.invoke("workflow:stop-agent", id, agentId),
+  messageWorkflowAgent: (id, agentId, text) => ipcRenderer.invoke("workflow:message-agent", id, agentId, text),
   reviseWorkflowContract: (id, contract) =>
     ipcRenderer.invoke("workflow:revise-contract", id, contract),
   approveWorkflowPlan: (id, revision, checkout) =>
     ipcRenderer.invoke("workflow:approve", id, revision, checkout),
   declineWorkflowPlan: (id) => ipcRenderer.invoke("workflow:decline", id),
+  requestPlanChanges: (id, revision, feedback) => ipcRenderer.invoke("workflow:request-plan-changes", id, revision, feedback),
   requestWorkflowCheck: (id) =>
     ipcRenderer.invoke("workflow:request-check", id),
   answerWorkflow: (id, question, text) =>
@@ -32,7 +35,12 @@ const bridge: WorkstationBridge = {
   fixWorkflow: (id) => ipcRenderer.invoke("workflow:fix", id),
   openWorkflowPreview: (id) => ipcRenderer.invoke("workflow:preview", id),
   workflowDiff: (id) => ipcRenderer.invoke("workflow:diff", id),
-  sendToProvider: (id, text) => ipcRenderer.invoke("provider:send", id, text),
+  getProviderControls: () => ipcRenderer.invoke("provider:controls"),
+  sendToProvider: (id, text, attachments, selection) => ipcRenderer.invoke("provider:send", id, text, attachments, selection),
+  sendToSpecialist: (id, role, text, attachments, selection) => ipcRenderer.invoke("specialist:send", id, role, text, attachments, selection),
+  answerSpecialist: (id, questionId, text) => ipcRenderer.invoke("specialist:answer", id, questionId, text),
+  retrySpecialistMessage: (id, messageId) => ipcRenderer.invoke("specialist:retry", id, messageId),
+  stopSpecialist: (id, agentId) => ipcRenderer.invoke("specialist:stop", id, agentId),
   retryProvider: (id) => ipcRenderer.invoke("provider:retry", id),
   cancelProvider: (id) => ipcRenderer.invoke("provider:cancel", id),
   answerProvider: (id, questionId, text) =>

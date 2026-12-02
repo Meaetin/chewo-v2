@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { roleLabel, WorkflowPane, type WorkflowSection } from "./WorkflowPane";
 import { AssistantProse, ChatEvent, ChatRow, ChatStatus } from "./ChatSurfaces";
 import type { Message, ProjectGitState, WorkspaceState, WorkstationSession } from "./shared/contracts";
@@ -60,7 +61,8 @@ export function WorkflowTranscriptItem({ message, chat, gitState, onState, onAge
     );
   }
   if (entry.kind === "review") {
-    const reviewer = work?.agents.filter((agent) => agent.role === "reviewer" && agent.status === "done").at(-1);
+    const reviewer = work?.agents.filter((agent) =>
+      agent.role === "reviewer" && agent.status === "done" && agent.transcript.some((text) => text.trim())).at(-1);
     const blocking = entry.review.blocking.length > 0;
     return (
       <>
@@ -121,6 +123,7 @@ export function WorkflowTranscriptItem({ message, chat, gitState, onState, onAge
             </button>
           ))}
         </div>
+        {work?.publication && <PullRequestStatus chat={chat} onState={onState} />}
         <details>
           <summary>Final report</summary>
           <pre className="snapshot-contents">{entry.report}</pre>
@@ -132,6 +135,43 @@ export function WorkflowTranscriptItem({ message, chat, gitState, onState, onAge
     ? "success" : entry.kind === "blocked" || entry.kind === "stopped" ? "warning" : "neutral"}>{message.text}</ChatEvent>;
 }
 
+function PullRequestStatus({ chat, onState }: Pick<Props, "chat" | "onState">) {
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const publication = chat.workflow?.publication;
+  if (!publication) return null;
+
+  async function openOrRetry() {
+    setBusy(true);
+    setError("");
+    try {
+      if (publication?.status === "published") {
+        await window.workstation.openWorkflowPullRequest(chat.id);
+      } else {
+        onState(await window.workstation.retryWorkflowPublication(chat.id));
+      }
+    } catch (issue) {
+      setError(issue instanceof Error ? issue.message : String(issue));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="paper-chat-publication" aria-live="polite">
+      {publication.status === "publishing" ? <p>Creating GitHub pull request…</p> : (
+        <>
+          {publication.status === "failed" && <p>{publication.detail}</p>}
+          <button type="button" className="paper-chat-button" disabled={busy} onClick={() => void openOrRetry()}>
+            {publication.status === "published" ? "Open GitHub pull request" : "Retry pull request"}
+          </button>
+        </>
+      )}
+      {error && <p role="alert">{error}</p>}
+    </div>
+  );
+}
+
 export function WorkflowTranscriptActions({ chat, gitState, onState }: Props) {
   const work = chat.workflow;
   if (!work) return null;
@@ -139,7 +179,7 @@ export function WorkflowTranscriptActions({ chat, gitState, onState }: Props) {
   const includes = (kind: NonNullable<Message["workflow"]>["kind"]) =>
     chat.messages.some((message) => message.workflow?.kind === kind);
   if (work.stage === "blocked" || work.detail ||
-    (work.request.parallel && ["execution", "integration"].includes(work.stage))) {
+    (work.request.parallel && work.stage === "execution")) {
     sections.push("status");
   }
   if (!work.planMessageId) {

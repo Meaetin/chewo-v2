@@ -1,5 +1,4 @@
 import type { ParallelPlan, WritingAssignment } from "../src/shared/contracts";
-import { checkCheckoutConfig, git } from "./git";
 import { validateRelativePath } from "./project-files";
 
 export function validateParallelPlan(
@@ -83,45 +82,4 @@ export function validateParallelPlan(
     for (const task of batch) visited.add(task.key);
   }
   return { contract: plan.contract.trim(), assignments };
-}
-
-const author = [
-  "-c",
-  "user.name=Agent Workstation",
-  "-c",
-  "user.email=workstation@localhost",
-];
-
-export async function commitContract(root: string, plan: ParallelPlan) {
-  await checkCheckoutConfig(root);
-  await git(
-    root,
-    ...author,
-    "commit",
-    "--allow-empty",
-    "-m",
-    "Record workstation task contract",
-    "-m",
-    JSON.stringify(plan),
-  );
-  return (await git(root, "rev-parse", "HEAD")).trim();
-}
-
-export async function integrateTask(root: string, commit: string) {
-  await checkCheckoutConfig(root);
-  try {
-    await git(root, ...author, "merge", "--no-edit", "--", commit);
-    return {
-      commit: (await git(root, "rev-parse", "HEAD")).trim(),
-      conflicts: [],
-    };
-  } catch (error) {
-    const conflicts =
-      (await git(root, "diff", "--name-only", "--diff-filter=U", "-z")).split(
-        "\0",
-      ).filter(Boolean);
-    if (!conflicts.length) throw error;
-    await git(root, "merge", "--abort");
-    return { commit: null, conflicts };
-  }
 }

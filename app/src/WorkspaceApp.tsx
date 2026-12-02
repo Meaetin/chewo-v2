@@ -75,7 +75,6 @@ function chatStatus(chat: WorkstationSession | undefined): { label: string; tone
     case "plan_review": return { label: "Awaiting plan approval", tone: "warning" };
     case "planning":
     case "execution":
-    case "integration":
     case "review": return { label: "Work in progress", tone: "active" };
     case "verification": {
       const approval = chat.approvals?.find(({ id }) => id === workflow.checkApprovalId);
@@ -147,7 +146,7 @@ export function WorkspaceApp(
   const workflow = chat?.workflow;
   const headingStatus = chatStatus(chat);
   const inspectingAgent = pane.kind === "specialist" || (pane.kind === "workflow" && Boolean(pane.agentId));
-  const workflowRunning = Boolean(workflow && ["planning", "execution", "integration", "review"].includes(workflow.stage));
+  const workflowRunning = Boolean(workflow && ["planning", "execution", "review"].includes(workflow.stage));
   const mentions = specialistRoles.flatMap((role) => {
     const existing = chat?.specialists?.find((agent) => agent.role === role);
     const working = workflow?.agents.filter((agent) =>
@@ -1432,7 +1431,7 @@ export function WorkspaceApp(
                             ? "!"
                             : ""}
                         </span>
-                        <span title={task.checkout?.branch}>
+                        <span>
                           {task.title}
                           {task.integration?.detail
                             ? ` · ${task.integration.detail}`

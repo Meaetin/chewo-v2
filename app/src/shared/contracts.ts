@@ -51,23 +51,15 @@ export type TaskRecord = {
   acceptanceCriteria: string[];
   evidence: string[];
   updatedAt: string;
-  checkout?: Checkout;
   ownedFiles?: string[];
   resources?: string[];
-  contractCommit?: string;
   integration?: {
     state:
       | "queued"
       | "editing"
-      | "ready"
-      | "integrated"
       | "applied"
-      | "conflict"
       | "superseded";
-    taskCommit?: string;
-    integratedCommit?: string;
     files?: string[];
-    conflicts?: string[];
     detail?: string;
   };
 };
@@ -77,11 +69,12 @@ export type Checkout = {
   path: string;
   baseCommit: string;
   startCommit: string;
+  baseBranch?: string | null;
 };
 export type SetupStatus = {
   state: "creating" | "failed" | "cancelled";
   detail: string;
-  checkout?: { branch: string; path: string };
+  checkout?: { branch: string; path: string; baseCommit?: string; baseBranch?: string | null };
 };
 export type SnapshotFile = {
   path: string;
@@ -201,7 +194,6 @@ export type WorkflowStage =
   | "planning"
   | "plan_review"
   | "execution"
-  | "integration"
   | "review"
   | "verification"
   | "blocked"
@@ -235,7 +227,6 @@ export type PlanRevision = {
   criteria: string[];
   at: string;
   contract?: string;
-  contractCommit?: string;
   projectBase?: string;
   plannedHead?: string;
   folderBase?: string;
@@ -258,7 +249,7 @@ export type WorkflowRecord = {
   planMessageId?: string;
   sourceMessageId?: string;
   sourceFiles?: string[];
-  replaceCheckout?: boolean;
+  pendingEdits?: { head: string; tree: string; needsCommitSubject?: boolean };
   reviewMessageId?: string;
   agents: WorkflowAgent[];
   changedFiles: ChangedPath[];
@@ -268,6 +259,10 @@ export type WorkflowRecord = {
   direct?: { root: string; revision?: string; diff?: string };
   detail?: string;
   report?: string;
+  publication?:
+    | { status: "publishing"; commit: string }
+    | { status: "published"; commit: string; url: string }
+    | { status: "failed"; commit: string; detail: string };
 };
 
 export type ProviderConversation = {
@@ -403,6 +398,8 @@ export interface WorkstationBridge {
   ): Promise<WorkspaceState>;
   fixWorkflow(sessionId: string): Promise<WorkspaceState>;
   openWorkflowPreview(sessionId: string): Promise<void>;
+  retryWorkflowPublication(id: string): Promise<WorkspaceState>;
+  openWorkflowPullRequest(id: string): Promise<void>;
   workflowDiff(sessionId: string): Promise<string>;
   updateLayout(rightOpen: boolean, rightWidth: number): Promise<WorkspaceState>;
   previewCheckout(

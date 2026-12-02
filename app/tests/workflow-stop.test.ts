@@ -58,6 +58,7 @@ test("a message in workflow activity steers only the selected live agent turn", 
       } : input.instructions?.startsWith("# Reviewer") ? {
         summary: "The edit satisfies the criteria.",
         blocking: [],
+        commitSubject: "fix: show Saved after activation",
       } : {
         note: "Update the Save status.",
         criteria: ["Save shows Saved."],
@@ -104,6 +105,7 @@ test("stopping a writer before its result is saved prevents the proposed edit", 
       } : input.instructions?.startsWith("# Reviewer") ? {
         summary: "The proposed edit satisfies the criteria.",
         blocking: [],
+        commitSubject: "fix: show Saved after activation",
       } : {
         note: "Update the Save status.",
         criteria: ["Save shows Saved."],
@@ -135,8 +137,6 @@ test("stopping a writer before its result is saved prevents the proposed edit", 
     await service.wait(sessionId);
 
     assert.equal(await readFile(path.join(worktree, "button.mjs"), "utf8"), buttonSource);
-    const task = session().tasks.find((item) => item.id === writer.taskId)!;
-    assert.equal(await readFile(path.join(task.checkout!.path, "button.mjs"), "utf8"), buttonSource);
     assert.equal(session().workflow!.agents.find((item) => item.id === writer.id)?.status, "stopped");
     assert.equal(session().workflow!.stage, "blocked");
     assert.match(session().workflow!.detail ?? "", /agent was stopped/);

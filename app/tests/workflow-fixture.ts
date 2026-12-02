@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import type { ConversationProvider } from "../electron/codex";
 import { git } from "../electron/git";
+import type { PublishWorkflow } from "../electron/publish-workflow";
 import { StateStore } from "../electron/storage";
 import { WorktreeService } from "../electron/worktrees";
 import { WorkspaceService } from "../electron/workspace";
@@ -54,6 +55,7 @@ export async function createWorkflowFixture(
   provider: ConversationProvider,
   root?: string,
   parallel = false,
+  publish?: PublishWorkflow,
 ) {
   root ??= await mkdtemp(path.join(os.tmpdir(), "aw-workflow-"));
   const original = path.join(root, "project");
@@ -147,6 +149,7 @@ export async function createWorkflowFixture(
     provider,
     roles,
     () => {},
+    publish,
   );
   return {
     root,

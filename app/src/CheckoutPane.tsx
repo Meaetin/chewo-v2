@@ -22,7 +22,7 @@ export function CheckoutPane({ chat, gitState, onState, onBack, approvePlan, ini
   const reviewPrompt = useRef<HTMLParagraphElement>(null);
   const inline = Boolean(approvePlan);
   const direct = gitState === "none" || gitState === "unborn";
-  const needsCheckout = chat?.projectId && (!chat.checkout || chat.workflow?.replaceCheckout);
+  const needsCheckout = chat?.projectId && !chat.checkout;
   const requiredFiles = review?.preview.requiredFiles ?? [];
   const unavailableFiles = requiredFiles.filter((path) =>
     !review?.preview.files.some((file) => file.path === path && file.after !== null));

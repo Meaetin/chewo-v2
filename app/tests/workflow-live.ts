@@ -24,7 +24,7 @@ const provider = new CodexProvider(providerRoot);
 const fixture = await createWorkflowFixture(provider, root, parallel);
 console.log("Fixture profile", fixture.profile);
 const { service, store } = fixture;
-const conversations = new ConversationService(store, provider, () => {}, service);
+const conversations = new ConversationService(store, provider, () => {}, service, undefined, fixture.worktrees);
 const sessionId = fromChat
   ? (await new WorkspaceService(store).createSession(store.snapshot().activeProjectId)).activeSessionId!
   : fixture.sessionId;
@@ -122,20 +122,9 @@ try {
   if (parallel) {
     const tasks = chat().tasks;
     assert.equal(tasks.length, 2);
-    assert.notEqual(tasks[0]?.checkout?.branch, tasks[1]?.checkout?.branch);
-    assert.equal(
-      tasks[0]?.checkout?.baseCommit,
-      work.revisions.at(-1)?.contractCommit,
-    );
-    assert.equal(
-      tasks[1]?.checkout?.baseCommit,
-      work.revisions.at(-1)?.contractCommit,
-    );
-    assert.ok(tasks.every((task) => task.integration?.state === "integrated"));
-    assert.notEqual(
-      tasks[0]?.integration?.integratedCommit,
-      tasks[1]?.integration?.integratedCommit,
-    );
+    assert.ok(tasks.every((task) => task.integration?.state === "applied"));
+    const listed = await git(fixture.original, "worktree", "list", "--porcelain");
+    assert.equal(listed.match(/^worktree /gm)?.length, fromChat ? 3 : 2);
   }
   assert.ok(
     work.agents.some((agent) => agent.role === "reviewer" && agent.threadId),

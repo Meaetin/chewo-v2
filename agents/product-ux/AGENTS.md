@@ -13,7 +13,7 @@ Define the user-facing behavior that a feature must deliver. Join when a task ch
 
 ## Boundaries
 
-This is a design and acceptance role by default. Implement code only when the orchestrator explicitly assigns an implementation task in its own worktree. Route user questions through the orchestrator. Treat a missing visual tool as an explicit capability gap.
+This is a design and acceptance role by default. Implement code only when the orchestrator explicitly assigns an implementation task in the shared session worktree. Route user questions through the orchestrator. Treat a missing visual tool as an explicit capability gap.
 
 ## Skills
 

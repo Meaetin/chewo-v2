@@ -27,7 +27,6 @@ export function WorkflowAgentActivityPane({ chat, agent, onBack, onState }: {
   const transcript = agent.transcript.filter((text) => text && !text.startsWith("Question:") && !text.startsWith("User:") &&
     !messages.some((message) => message.text === text));
   const operations = (agent.activity ?? []).filter((event) => event.title !== "Message from you");
-  const task = chat.tasks.find((item) => item.id === agent.taskId);
   const active = agent.status === "running" || agent.status === "waiting";
   useEffect(() => {
     if (replyId) input.current?.focus();
@@ -79,11 +78,11 @@ export function WorkflowAgentActivityPane({ chat, agent, onBack, onState }: {
           ))}
           {agent.status === "stopped" && <ChatEvent tone="warning">You stopped {name}.</ChatEvent>}
           {!messages.length && !operations.length && !transcript.length && <p className="paper-chat-muted">{active ? "Waiting for the first activity." : "No activity was recorded."}</p>}
-          {task?.checkout && (
+          {chat.checkout && (
             <details className="paper-task-details">
-              <summary>Task worktree</summary>
-              <p>Branch <code>{task.checkout.branch}</code></p>
-              <p><code>{task.checkout.path}</code></p>
+              <summary>Session worktree</summary>
+              <p>Branch <code>{chat.checkout.branch}</code></p>
+              <p><code>{chat.checkout.path}</code></p>
             </details>
           )}
         </ConversationContent>

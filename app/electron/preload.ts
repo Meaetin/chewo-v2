@@ -34,6 +34,8 @@ const bridge: WorkstationBridge = {
     ipcRenderer.invoke("workflow:waive", id, kind, reason),
   fixWorkflow: (id) => ipcRenderer.invoke("workflow:fix", id),
   openWorkflowPreview: (id) => ipcRenderer.invoke("workflow:preview", id),
+  retryWorkflowPublication: (id) => ipcRenderer.invoke("workflow:retry-publication", id),
+  openWorkflowPullRequest: (id) => ipcRenderer.invoke("workflow:open-pr", id),
   workflowDiff: (id) => ipcRenderer.invoke("workflow:diff", id),
   getProviderControls: () => ipcRenderer.invoke("provider:controls"),
   sendToProvider: (id, text, attachments, selection) => ipcRenderer.invoke("provider:send", id, text, attachments, selection),

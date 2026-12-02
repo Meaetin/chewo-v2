@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, realpath, rm, writeFile } from "node:fs/promises";
+import { realpath, rm } from "node:fs/promises";
 import path from "node:path";
 import type {
   ChangedPath,
@@ -22,12 +22,9 @@ import { attachmentContext, attachmentImages, validateAttachments } from "./chat
 import { type ConversationProvider, object, rejectCredential, safeText } from "./codex";
 import { atomicFolderWrite, describeEdits, type Edit, type TextFile } from "./direct-work";
 import { checkCheckoutConfig, git } from "./git";
-import {
-  commitContract,
-  integrateTask,
-  validateParallelPlan,
-} from "./parallel-work";
+import { validateParallelPlan } from "./parallel-work";
 import { maxAgentContextBytes, maxAgentFileBytes, readProjectFile, validateRelativePath } from "./project-files";
+import { publishWorkflow, type PublishWorkflow } from "./publish-workflow";
 import { StateStore } from "./storage";
 import { gitHead, inspectProjectGit } from "./workspace";
 import { localCheckCommand, runLocalCheck } from "./workflow-check";
@@ -60,6 +57,20 @@ const editsSchema = schema({
   files: { type: "array", items: schema({ path: string, content: string }) },
 });
 const reviewSchema = schema({ summary: string, blocking: strings });
+const gitReviewSchema = schema({ summary: string, blocking: strings, commitSubject: string });
+const commitSubjectSchema = schema({ commitSubject: string });
+const commitSubjectInstructions = [
+  "Write commitSubject as a single Conventional Commit subject, at most 72 characters.",
+  "Use fix for a bug fix, feat for new behavior, or the matching refactor, perf, docs, test, build, ci, style, chore, or revert type.",
+  "Use an optional scope and an imperative description naming the actual change. Example: fix(composer): align provider controls.",
+  "Name only what this commit changes.",
+].join(" ");
+const genericCommitDescriptions = [
+  /^implement (?:the |a )?(?:(?:approved|requested) )?(?:feature|plan|request)$/i,
+  /^(?:apply|make|update) (?:the )?changes$/i,
+  /^(?:fix|address) (?:the |an? )?(?:issues?|bugs?)$/i,
+  /^(?:update|improve) (?:the )?(?:code|implementation)$/i,
+];
 const sha = (value: string) => createHash("sha256").update(value).digest("hex");
 const now = () => new Date().toISOString();
 
@@ -77,6 +88,15 @@ function stringList(value: unknown): string[] {
     throw new Error("The agent returned invalid criteria or findings.");
   }
   return value as string[];
+}
+
+function validCommitSubject(value: unknown): string | undefined {
+  if (typeof value !== "string" || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(value)) return;
+  const subject = value.trim().replace(/\.$/, "");
+  const description = /^(?:feat|fix|refactor|perf|docs|test|build|ci|style|chore|revert)(?:\([\p{L}\p{N}._/-]+\))?!?: (.+)$/u.exec(subject)?.[1];
+  if (!description?.trim() || [...subject].length > 72 || safeText(subject, subject.length) !== subject) return;
+  if (genericCommitDescriptions.some((pattern) => pattern.test(description.trim()))) return;
+  return subject;
 }
 
 function workflow(chat: WorkstationSession): WorkflowRecord {
@@ -175,7 +195,7 @@ export function updateCompletion(chat: WorkstationSession, commit: string) {
     if (task.status !== "waiting") continue;
     task.status = "completed";
     task.evidence.push(
-      `${work.direct ? "Folder" : "Integrated"} revision ${commit}`,
+      `${work.direct ? "Folder" : "Session"} revision ${commit}`,
       ...checks.map((check) => `${check!.kind}: ${check!.status}`),
     );
     task.updatedAt = now();
@@ -196,6 +216,7 @@ export class WorkflowService {
     { sessionId: string; agentId: string; signal: AbortSignal; answer: (text: string) => void }
   >();
   private reservations = new Set<string>();
+  private publications = new Map<string, Promise<void>>();
   private directWrites = new Set<string>();
   private readonly gate: ApprovalGate;
 
@@ -205,17 +226,19 @@ export class WorkflowService {
     private readonly provider: ConversationProvider,
     private readonly roles: Record<Role, string>,
     private readonly notify: (event: ConversationUpdate) => void,
+    private readonly publish: PublishWorkflow = publishWorkflow,
   ) {
     this.gate = new ApprovalGate(store);
   }
 
   async start(id: string, request: WorkflowRequest) {
+    activeChat(this.store.snapshot(), id);
+    await this.worktrees.ensureSession(id);
     const state = this.store.snapshot();
     const chat = activeChat(state, id);
     const project = state.projects.find((item) => item.id === chat.projectId);
     if (!project) throw new Error("Select a project first.");
     const direct = !chat.checkout && (await inspectProjectGit(project.path)).gitState !== "ready";
-    if (!direct && !chat.checkout) throw new Error("Use Worktrees to prepare a session checkout first.");
     if (!direct && (!request?.previewFile || !request.checkFile)) {
       throw new Error("Choose an HTML preview and a separate JavaScript verification file.");
     }
@@ -347,7 +370,7 @@ export class WorkflowService {
     const chat = this.chat(id);
     const work = workflow(chat);
     const project = feedback && this.store.snapshot().projects.find((item) => item.id === chat.projectId);
-    const checkout = work.replaceCheckout ? undefined : chat.checkout;
+    const checkout = chat.checkout;
     const root = work.direct?.root ?? checkout?.path ?? (project ? project.path : this.workflowRoot(chat));
     if (feedback && await realpath(root) !== root) throw new Error("The project folder moved.");
     const planHead = feedback && !work.direct ? await gitHead(root) : undefined;
@@ -440,7 +463,7 @@ export class WorkflowService {
     const chat = activeChat(this.store.snapshot(), id);
     const work = workflow(chat);
     const base = work.revisions.at(-1)?.projectBase;
-    const needsCheckout = !work.direct && (!chat.checkout || work.replaceCheckout);
+    const needsCheckout = !work.direct && !chat.checkout;
     if (this.running.has(id)) {
       throw new Error("Wait for the current operation to finish.");
     }
@@ -482,7 +505,7 @@ export class WorkflowService {
     }
     const plannedHead = work.revisions.at(-1)?.plannedHead;
     if (!needsCheckout && plannedHead && chat.checkout &&
-      await this.cleanHead(chat.checkout.path, chat.checkout.branch) !== plannedHead) {
+      (await this.sessionRevision(chat)).head !== plannedHead) {
       throw new Error("The session worktree changed after planning. Prepare a new plan.");
     }
     await this.change(id, (chat, work) => {
@@ -547,7 +570,7 @@ export class WorkflowService {
       if (work.stage === "blocked") {
         work.detail = work.direct
           ? "Workflow stopped. Review the project folder before retrying."
-          : "Workflow stopped. Task branches and the integrated revision were preserved.";
+          : "Workflow stopped. Staged edits and the session worktree were preserved.";
       }
       postWorkflowItem(chat, { kind: "stopped" }, "You stopped the workflow.");
       audit(chat, "workflow_stopped", "Cancellation requested by the user.");
@@ -600,7 +623,7 @@ export class WorkflowService {
     const current = workflow(activeChat(this.store.snapshot(), id));
     if (
       !current.request.parallel || !current.revisions.length ||
-      !["execution", "integration", "plan_review", "blocked"].includes(
+      !["execution", "plan_review", "blocked"].includes(
         current.stage,
       )
     ) {
@@ -623,13 +646,13 @@ export class WorkflowService {
       work.request.parallel = next;
       work.stage = "plan_review";
       work.detail =
-        "Review the revised contract before creating fresh task branches.";
+        "Review the revised contract before assigning the remaining work.";
       delete work.checkApprovalId;
       delete work.review;
       delete work.reviewMessageId;
       delete work.report;
       for (const task of chat.tasks) {
-        if (!task.integration || task.integration.state === "integrated") {
+        if (!task.integration || task.integration.state === "applied") {
           continue;
         }
         task.status = "cancelled";
@@ -645,7 +668,7 @@ export class WorkflowService {
       audit(
         chat,
         "contract_revised",
-        "Prior unintegrated tasks superseded. New approval required.",
+        "Prior tasks with unapplied edits superseded. New approval required.",
       );
     });
     return this.store.snapshot();
@@ -658,6 +681,15 @@ export class WorkflowService {
     const chat = activeChat(this.store.snapshot(), id);
     const current = workflow(chat);
     if (current.stage !== "blocked") throw new Error("There is no blocked implementation to fix.");
+    if (current.pendingEdits?.needsCommitSubject) {
+      await this.change(id, (_, work) => {
+        if (work.stage !== "blocked") throw new Error("The review is already running.");
+        work.stage = "review";
+        delete work.detail;
+      });
+      this.launch(id, (signal) => this.review(id, signal));
+      return this.store.snapshot();
+    }
     const restartPlan = !current.revisions.length;
     const retryReason = current.detail ?? "Address the recorded review findings or check failures.";
     if (current.direct) {
@@ -687,7 +719,7 @@ export class WorkflowService {
       }
       return this.store.snapshot();
     }
-    if (!chat.checkout || current.replaceCheckout) {
+    if (!chat.checkout) {
       await this.change(id, (_, work) => {
         if (work.stage !== "blocked" || !work.revisions.length) {
           throw new Error("Review the plan before preparing the worktree.");
@@ -697,7 +729,6 @@ export class WorkflowService {
       });
       return this.store.snapshot();
     }
-    if (!restartPlan && await this.reviewMissingSource(id, chat, current)) return this.store.snapshot();
     await this.change(id, (chat, work) => {
       if (work.stage !== "blocked") {
         throw new Error("There is no blocked implementation to fix.");
@@ -707,11 +738,6 @@ export class WorkflowService {
         delete work.detail;
         audit(chat, "plan_retried", "The user retried planning.");
         return;
-      }
-      if (chat.tasks.some((task) => task.integration?.state === "conflict")) {
-        throw new Error(
-          "Review the conflicting files and revise the contract before restarting parallel work.",
-        );
       }
       for (const task of chat.tasks) {
         if (task.status === "waiting" || task.status === "running") {
@@ -723,7 +749,7 @@ export class WorkflowService {
       audit(
         chat,
         "fix_requested",
-        "Fix task starts from the current integrated revision.",
+        "Fix task starts from the current session files.",
       );
     });
     this.launch(
@@ -732,36 +758,6 @@ export class WorkflowService {
         restartPlan ? this.plan(id, signal) : this.implement(id, signal, retryReason),
     );
     return this.store.snapshot();
-  }
-
-  private async reviewMissingSource(id: string, chat: WorkstationSession, work: WorkflowRecord) {
-    const revision = approvedRevision(chat, work);
-    const checkout = chat.checkout!;
-    const plannedOnProject = revision.projectBase && !revision.plannedHead;
-    const candidates = work.sourceFiles ?? (plannedOnProject ? this.workflowPaths(work.request) : []);
-    let missing = (await this.scopedFiles(checkout.path, candidates))
-      .filter(({ content }) => content === null).map(({ path }) => path);
-    if (missing.length && !work.sourceFiles) {
-      const project = this.store.snapshot().projects.find(({ id }) => id === chat.projectId);
-      if (!project) throw new Error("The project for this workflow could not be found.");
-      missing = (await this.scopedFiles(project.path, missing))
-        .filter(({ content }) => content !== null).map(({ path }) => path);
-    }
-    if (!missing.length) return false;
-    if (await this.cleanHead(checkout.path, checkout.branch) !== checkout.startCommit) {
-      throw new Error(`The worktree has advanced and is missing planned source files: ${missing.join(", ")}. Prepare a plan from a worktree that contains those files.`);
-    }
-    await this.change(id, (chat, work) => {
-      if (work.stage !== "blocked") throw new Error("A fix is already being prepared.");
-      work.sourceFiles ??= missing;
-      work.replaceCheckout = true;
-      work.stage = "plan_review";
-      work.detail = `Review the worktree and include the missing source files: ${missing.join(", ")}.`;
-      work.revisions.push({ ...revision, at: now(), retryReason: work.detail });
-      postPlan(chat, work);
-      audit(chat, "checkout_review_required", work.detail);
-    });
-    return true;
   }
 
   async answer(id: string, questionId: string, text: string) {
@@ -835,7 +831,7 @@ export class WorkflowService {
         }
         return runLocalCheck(command, scope.target, signal);
       });
-      if (workflow(chat).direct) await this.reviewedCommit(chat);
+      await this.reviewedCommit(this.chat(id));
       await this.checkResult(id, {
         kind: "local",
         status: result.passed ? "passed" : "failed",
@@ -911,11 +907,12 @@ export class WorkflowService {
 
   async wait(id: string) {
     await this.running.get(id)?.promise;
+    await this.publications.get(id);
   }
   async shutdown() {
     for (const run of this.running.values()) run.controller.abort();
     await Promise.allSettled(
-      [...this.running.values()].map((run) => run.promise),
+      [...this.running.values()].map((run) => run.promise).concat([...this.publications.values()]),
     );
   }
 
@@ -949,6 +946,7 @@ export class WorkflowService {
     const promise = Promise.resolve().then(() => operation(controller.signal))
       .catch((error) =>
         this.change(id, (chat, work) => {
+          if (work.stage === "completed" || work.stage === "completed_with_waiver") return;
           work.stage = "blocked";
           work.detail = safeText(
             error instanceof Error ? error.message : String(error),
@@ -1186,10 +1184,7 @@ export class WorkflowService {
     const chat = this.chat(id);
     const work = workflow(chat);
     const revision = retryReason ? approvedRevision(chat, work) : work.revisions.at(-1)!;
-    const base = await this.cleanHead(
-      chat.checkout!.path,
-      chat.checkout!.branch,
-    );
+    const base = await this.sessionRevision(chat);
     const resources = [
       ...new Set(
         work.request.parallel?.assignments.flatMap((item) => item.resources) ??
@@ -1215,9 +1210,9 @@ export class WorkflowService {
         files: work.request.files,
         dependencies: [],
         resources,
-      }], revision.contractCommit);
-      await this.runTask(id, task!, base, signal, retryReason, revision);
-      await this.mergeTask(id, task!.id, base, signal);
+      }]);
+      const result = await this.proposeTaskEdits(id, task!, signal, retryReason, revision);
+      await this.applyTaskEdits(id, task!, result, base, signal);
     } finally {
       for (const resource of resources) this.reservations.delete(resource);
     }
@@ -1310,27 +1305,18 @@ export class WorkflowService {
 
   private async implementParallel(id: string, signal: AbortSignal) {
     const chat = this.chat(id);
-    const root = chat.checkout!.path;
     const plan = workflow(chat).request.parallel!;
-    await this.cleanHead(root, chat.checkout!.branch);
-    signal.throwIfAborted();
-    const contractCommit = await commitContract(root, plan);
-    await this.change(id, (chat, work) => {
-      work.revisions.at(-1)!.contractCommit = contractCommit;
-      delete work.detail;
-      audit(chat, "contract_committed", contractCommit);
-    });
-    const tasks = await this.stageTasks(id, plan.assignments, contractCommit);
-    const integrated = new Set<string>();
-    let head = contractCommit;
-    while (integrated.size < tasks.length) {
+    let base = await this.sessionRevision(chat);
+    const tasks = await this.stageTasks(id, plan.assignments);
+    const applied = new Set<string>();
+    while (applied.size < tasks.length) {
       signal.throwIfAborted();
       const ready: TaskRecord[] = [];
       try {
         for (const task of tasks) {
-          if (integrated.has(task.id)) continue;
+          if (applied.has(task.id)) continue;
           const dependenciesReady = task.dependencies.every((dependency) =>
-            integrated.has(dependency)
+            applied.has(dependency)
           );
           const collision = task.resources?.find((resource) =>
             this.reservations.has(resource)
@@ -1339,7 +1325,7 @@ export class WorkflowService {
             await this.updateTask(id, task.id, (record) => {
               record.integration!.detail = collision
                 ? `Waiting for resource ${collision}`
-                : "Waiting for dependency integration";
+                : "Waiting for dependency edits";
             });
             continue;
           }
@@ -1357,14 +1343,16 @@ export class WorkflowService {
           work.stage = "execution";
         });
         const results = await Promise.allSettled(
-          ready.map((task) => this.runTask(id, task, head, signal)),
+          ready.map((task) => this.proposeTaskEdits(id, task, signal)),
         );
+        for (const [index, result] of results.entries()) {
+          if (result.status !== "fulfilled") continue;
+          const task = ready[index]!;
+          base = await this.applyTaskEdits(id, task, result.value, base, signal);
+          applied.add(task.id);
+        }
         const failure = results.find((result) => result.status === "rejected");
         if (failure?.status === "rejected") throw failure.reason;
-        for (const task of ready) {
-          head = await this.mergeTask(id, task.id, head, signal);
-          integrated.add(task.id);
-        }
       } finally {
         for (const task of ready) {
           for (const resource of task.resources ?? []) {
@@ -1379,7 +1367,6 @@ export class WorkflowService {
   private async stageTasks(
     id: string,
     assignments: WritingAssignment[],
-    contractCommit?: string,
   ) {
     const keys = new Map(
       assignments.map((assignment) => [assignment.key, randomUUID()]),
@@ -1396,7 +1383,6 @@ export class WorkflowService {
       updatedAt: now(),
       ownedFiles: assignment.files,
       resources: assignment.resources,
-      contractCommit,
       integration: { state: "queued" },
     }));
     await this.change(id, (chat, work) => {
@@ -1428,10 +1414,9 @@ export class WorkflowService {
     });
   }
 
-  private async runTask(
+  private async proposeTaskEdits(
     id: string,
     record: TaskRecord,
-    base: string,
     signal: AbortSignal,
     retryReason?: string,
     approvedPlan?: PlanRevision,
@@ -1445,10 +1430,10 @@ export class WorkflowService {
       task.integration = { state: "editing" };
       audit(chat, "task_started", task.id);
     });
-    const checkout = await this.worktrees.createTask(id, record.id, base);
-    const context = await this.context(checkout.path, scope);
+    const root = this.workflowRoot(this.chat(id));
+    const context = await this.context(root, scope);
     const entry = work.request.previewFile && !scope.includes(work.request.previewFile)
-      ? await this.context(checkout.path, [work.request.previewFile])
+      ? await this.context(root, [work.request.previewFile])
       : "";
     const prompt = [
       `Request: ${work.request.intent}`,
@@ -1461,7 +1446,7 @@ export class WorkflowService {
       `Prior check results: ${JSON.stringify(work.checks.slice(-2))}`,
       "Return complete UTF-8 contents for each changed owned file. Preserve existing behavior outside the request. Keep the approved interface contract fixed. The workstation applies your proposed content; do not attempt to run tools.",
     ].join("\n");
-    const result = await this.role(
+    return this.role(
       id,
       record.owner as "web" | "backend",
       record.title,
@@ -1470,76 +1455,47 @@ export class WorkflowService {
       signal,
       record.id,
     );
-    signal.throwIfAborted();
-    await this.applyEdits(checkout.path, scope, result.files);
-    const commit = await this.cleanHead(checkout.path, checkout.branch);
-    const files = (await git(
-      checkout.path,
-      "diff",
-      "--name-only",
-      "--no-renames",
-      "-z",
-      base,
-      commit,
-    )).split("\0").filter(Boolean);
-    if (!files.length || files.some((file) => !scope.includes(file))) {
-      throw new Error("Task commit does not match its file ownership.");
-    }
-    const diff = await git(checkout.path, "diff", "--no-ext-diff", "--no-textconv", base, commit, "--", ...files)
-      .catch(() => "");
-    await this.updateTask(id, record.id, (task, chat) => {
-      task.status = "waiting";
-      task.integration = { state: "ready", taskCommit: commit, files };
-      task.evidence.push(`Task commit ${commit}`);
-      recordTaskEdits(chat, task.id, result.summary, files, diff);
-      audit(chat, "task_committed", commit);
-    });
   }
 
-  private async mergeTask(
+  private async applyTaskEdits(
     id: string,
-    taskId: string,
-    expectedHead: string,
+    task: TaskRecord,
+    result: Record<string, unknown>,
+    base: { head: string; tree: string },
     signal: AbortSignal,
   ) {
-    signal.throwIfAborted();
     const chat = this.chat(id);
-    const root = chat.checkout!.path;
-    const task = chat.tasks.find((item) => item.id === taskId)!;
-    if (task.integration?.state !== "ready" || !task.integration.taskCommit) {
-      throw new Error("Task has no staged commit.");
+    const root = this.workflowRoot(chat);
+    const scope = task.ownedFiles!;
+    const edits = await this.prepareEdits(root, scope, result.files);
+    const before = await this.scopedFiles(root, scope);
+    const { files, diff } = await describeEdits(before, edits);
+    await checkCheckoutConfig(root);
+    const current = await this.sessionRevision(chat);
+    if (current.head !== base.head || current.tree !== base.tree) {
+      throw new Error("The session files changed while the agent was working.");
     }
-    if (await this.cleanHead(root, chat.checkout!.branch) !== expectedHead) {
-      throw new Error("Session HEAD changed during integration.");
+    signal.throwIfAborted();
+    const changed = edits.filter((edit) => files.some((file) => file.path === edit.name));
+    for (const edit of changed) {
+      await atomicFolderWrite(await ensureSafeDestination(root, edit.name), edit.content);
     }
-    await this.change(id, (_, work) => {
-      work.stage = "integration";
+    await git(root, "add", "--", ...changed.map((edit) => edit.name));
+    const next = await this.indexRevision(chat);
+    const staged = (await git(root, "diff", "--name-only", "--no-renames", "-z", base.tree, next.tree))
+      .split("\0").filter(Boolean);
+    if (next.head !== base.head || staged.length !== changed.length ||
+      staged.some((file) => !changed.some((edit) => edit.name === file))) {
+      throw new Error("The session index changed while applying the task. Inspect the staged changes.");
+    }
+    await this.updateTask(id, task.id, (record, chat, work) => {
+      record.status = "waiting";
+      record.integration = { state: "applied", files: staged };
+      work.pendingEdits = next;
+      recordTaskEdits(chat, record.id, result.summary, staged, diff);
+      audit(chat, "task_edits_staged", staged.join(", "));
     });
-    const result = await integrateTask(root, task.integration.taskCommit);
-    await this.updateTask(id, taskId, (record, chat) => {
-      if (!result.commit) {
-        record.status = "blocked";
-        record.integration!.state = "conflict";
-        record.integration!.conflicts = result.conflicts;
-        audit(chat, "integration_conflict", result.conflicts.join(", "));
-      } else {
-        record.integration!.state = "integrated";
-        record.integration!.integratedCommit = result.commit;
-        audit(
-          chat,
-          "task_integrated",
-          `${record.integration!.taskCommit} → ${result.commit}`,
-        );
-      }
-    });
-    if (!result.commit) {
-      throw new Error(
-        `Integration conflict in ${
-          result.conflicts.join(", ")
-        }. Both branches are preserved.`,
-      );
-    }
-    return result.commit;
+    return next;
   }
 
   private async prepareEdits(root: string, scope: string[], files: unknown): Promise<Edit[]> {
@@ -1570,47 +1526,70 @@ export class WorkflowService {
     return edits;
   }
 
-  private async applyEdits(root: string, scope: string[], files: unknown) {
-    const edits = await this.prepareEdits(root, scope, files);
-    await checkCheckoutConfig(root);
-    await this.cleanHead(root);
-    for (const { destination, content } of edits) {
-      await mkdir(path.dirname(destination), { recursive: true });
-      await writeFile(destination, content);
+  private async indexRevision(chat: WorkstationSession) {
+    const { path: root, branch } = chat.checkout!;
+    if ((await git(root, "branch", "--show-current")).trim() !== branch) {
+      throw new Error("Restore the recorded session branch before continuing.");
     }
-    await git(root, "add", "--", ...edits.map((edit) => edit.name));
-    await git(
-      root,
-      "-c",
-      "user.name=Agent Workstation",
-      "-c",
-      "user.email=workstation@localhost",
-      "commit",
-      "-m",
-      "Implement approved feature",
-    );
+    const head = (await git(root, "rev-parse", "HEAD")).trim();
+    const tree = (await git(root, "write-tree")).trim();
+    const workingChanges = await git(root, "diff", "--name-only", "-z", "--ignore-submodules=none");
+    const untracked = await git(root, "ls-files", "--others", "--exclude-standard", "-z");
+    if (workingChanges || untracked) {
+      throw new Error("The session worktree has unstaged changes. Inspect them before continuing.");
+    }
+    return { head, tree };
+  }
+
+  private async sessionRevision(chat: WorkstationSession) {
+    const revision = await this.indexRevision(chat);
+    const pending = workflow(chat).pendingEdits;
+    const expectedTree = pending?.tree ??
+      (await git(chat.checkout!.path, "rev-parse", `${revision.head}^{tree}`)).trim();
+    const pendingCommitted = pending && revision.head !== pending.head &&
+      (await git(chat.checkout!.path, "rev-parse", "--verify", "--quiet", `${revision.head}^`)
+        .then((value) => value.trim(), () => null)) === pending.head &&
+      (await git(chat.checkout!.path, "rev-parse", `${revision.head}^{tree}`)).trim() === pending.tree;
+    if (revision.tree !== expectedTree || (pending && revision.head !== pending.head && !pendingCommitted)) {
+      throw new Error("The session index changed outside the workflow. Inspect the staged changes.");
+    }
+    return revision;
+  }
+
+  private async commitReviewedTree(chat: WorkstationSession, revision: { head: string; tree: string }, subject: string) {
+    const { path: root, branch } = chat.checkout!;
+    const commit = (await git(root,
+      "-c", "user.name=Agent Workstation", "-c", "user.email=workstation@localhost",
+      "commit-tree", revision.tree, "-p", revision.head, "-m", subject,
+    )).trim();
+    await git(root, "update-ref", "-m", "Commit reviewed session changes",
+      `refs/heads/${branch}`, commit, revision.head);
+    return commit;
   }
 
   private async review(id: string, signal: AbortSignal) {
     const chat = this.chat(id);
     const work = workflow(chat);
     const root = this.workflowRoot(chat);
-    const commit = work.direct
-      ? await this.folderRevision(root, work.request)
-      : await this.cleanHead(root, chat.checkout!.branch);
-    if (work.direct && commit !== work.direct.revision) {
+    const revision = work.direct ? undefined : await this.sessionRevision(chat);
+    const reviewedRevision = revision?.tree ?? await this.folderRevision(root, work.request);
+    if (work.direct && reviewedRevision !== work.direct.revision) {
       throw new Error("Project files changed before review. Review the folder again.");
     }
-    const diff = await this.combinedDiff(chat);
+    const diff = await this.combinedDiff(chat, revision?.tree);
     rejectCredential(diff, "The combined diff");
+    const commitDiff = revision
+      ? (revision.head === chat.checkout!.baseCommit ? diff : await this.combinedDiff(chat, revision.tree, revision.head))
+      : "";
+    rejectCredential(commitDiff, "The staged diff");
     const stats = work.direct ? "" : await git(
       root,
       "diff",
       "--numstat",
       "-z",
       "--no-renames",
-      chat.checkout!.startCommit,
-      "HEAD",
+      chat.checkout!.baseCommit,
+      reviewedRevision,
     );
     const changedFiles: ChangedPath[] = work.direct ? work.changedFiles : stats.split("\0").filter(Boolean).map(
       (entry) => {
@@ -1637,22 +1616,52 @@ export class WorkflowService {
       "Review the combined changes",
       [
         `Request: ${work.request.intent}`,
-        `Revision under review: ${commit}`,
+        `Revision under review: ${reviewedRevision}`,
         `Acceptance criteria: ${
           JSON.stringify(work.revisions.at(-1)?.criteria)
         }`,
         `Exact combined diff:\n${diff}`,
+        commitDiff && commitDiff !== diff ? `Changes for this commit:\n${commitDiff}` : "",
+        commitDiff ? commitSubjectInstructions : "",
         `Current browser entry and test source:\n${context}`,
         "Apply the supplied review procedure. When a browser entry is supplied, inspect its interaction wiring before drawing conclusions about the diff. Checks and browser evidence are separate gates.",
-      ].join("\n"),
-      reviewSchema,
+      ].filter(Boolean).join("\n"),
+      commitDiff ? gitReviewSchema : reviewSchema,
       signal,
     );
     const blocking = stringList(reviewed.blocking);
-    if (work.direct && await this.folderRevision(root, work.request) !== commit) {
+    let subject = validCommitSubject(reviewed.commitSubject);
+    if (!blocking.length && revision && commitDiff && !subject) {
+      await this.change(id, (_, work) => {
+        work.pendingEdits = { ...revision, needsCommitSubject: true };
+      });
+      const named = await this.role(id, "reviewer", "Name the reviewed commit",
+        `${commitSubjectInstructions}\nChanges for this commit:\n${commitDiff}`, commitSubjectSchema, signal);
+      subject = validCommitSubject(named.commitSubject);
+    }
+    signal.throwIfAborted();
+    let commit = reviewedRevision;
+    if (revision) {
+      const current = await this.sessionRevision(this.chat(id));
+      if (current.head !== revision.head || current.tree !== revision.tree) {
+        throw new Error("Session files changed during review. Review the current changes again.");
+      }
+      if (!blocking.length && commitDiff && !subject) {
+        throw new Error("The reviewer did not return a specific Conventional Commit subject. Retry the review to name the staged changes.");
+      }
+      if (!blocking.length) commit = subject && commitDiff
+        ? await this.commitReviewedTree(chat, revision, subject)
+        : revision.head;
+    } else if (await this.folderRevision(root, work.request) !== reviewedRevision) {
       throw new Error("Project files changed during review. Review the folder again.");
     }
     await this.change(id, (chat, work) => {
+      if (!blocking.length && revision) {
+        delete work.pendingEdits;
+        audit(chat, "reviewed_commit_created", commit);
+      } else if (work.pendingEdits) {
+        delete work.pendingEdits.needsCommitSubject;
+      }
       work.review = {
         commit,
         blocking,
@@ -1678,10 +1687,8 @@ export class WorkflowService {
     });
   }
 
-  private async cleanHead(root: string, branch?: string) {
-    if (
-      branch && (await git(root, "branch", "--show-current")).trim() !== branch
-    ) {
+  private async cleanHead(root: string, branch: string) {
+    if ((await git(root, "branch", "--show-current")).trim() !== branch) {
       throw new Error(
         "The workstation worktree is on a different branch. Restore the recorded branch before continuing.",
       );
@@ -1697,7 +1704,7 @@ export class WorkflowService {
     return (await git(root, "rev-parse", "HEAD")).trim();
   }
 
-  private async combinedDiff(chat: WorkstationSession) {
+  private async combinedDiff(chat: WorkstationSession, target?: string, base?: string) {
     const direct = chat.workflow?.direct;
     if (direct) return direct.diff ?? "";
     const checkout = chat.checkout;
@@ -1708,8 +1715,8 @@ export class WorkflowService {
       "--no-ext-diff",
       "--no-textconv",
       "--no-renames",
-      checkout.startCommit,
-      "HEAD",
+      base ?? checkout.baseCommit,
+      target ?? chat.workflow?.pendingEdits?.tree ?? "HEAD",
     );
     if (diff.length > 100_000) {
       throw new Error("The combined diff is too large for review.");
@@ -1726,7 +1733,7 @@ export class WorkflowService {
     const root = this.workflowRoot(chat);
     const commit = work.direct
       ? await this.folderRevision(root, work.request)
-      : await this.cleanHead(root);
+      : await this.cleanHead(root, chat.checkout!.branch);
     if (commit !== work.review.commit) {
       throw new Error(
         "The reviewed files changed and require a new review.",
@@ -1757,14 +1764,75 @@ export class WorkflowService {
 
   private async checkResult(id: string, check: WorkflowCheck) {
     await this.change(id, (chat, work) => {
+      if (!["verification", "blocked"].includes(work.stage)) {
+        throw new Error("This workflow is no longer awaiting checks.");
+      }
       if (work.review?.commit !== check.commit || work.review.blocking.length) {
         throw new Error("Check refers to an unreviewed revision.");
+      }
+      if (check.status === "waived" && [...work.checks].reverse().find((prior) =>
+        prior.kind === check.kind && prior.commit === check.commit)?.status === "passed") {
+        throw new Error("This check already passed.");
       }
       work.checks.push(check);
       postWorkflowItem(chat, { kind: "check", check, index: work.checks.length - 1 },
         `${check.kind === "local" ? "Local test" : "Browser check"} · ${check.status}`);
       audit(chat, `check_${check.status}`, `${check.kind} · ${check.commit}`);
       updateCompletion(chat, check.commit);
+      if (chat.checkout && !work.direct && work.changedFiles.length > 0 &&
+        ["completed", "completed_with_waiver"].includes(work.stage)) {
+        work.publication = { status: "publishing", commit: check.commit };
+      }
     });
+    if (workflow(this.chat(id)).publication?.status === "publishing") {
+      await this.publishCompleted(id);
+    }
+  }
+
+  async retryPublication(id: string) {
+    const work = workflow(activeChat(this.store.snapshot(), id));
+    if (work.publication?.status !== "failed") throw new Error("There is no failed pull request to retry.");
+    await this.change(id, (_, work) => {
+      if (work.publication?.status !== "failed") throw new Error("Pull request publication is already running.");
+      work.publication = { status: "publishing", commit: work.publication.commit };
+    });
+    await this.publishCompleted(id);
+    return this.store.snapshot();
+  }
+
+  private async publishCompleted(id: string) {
+    const existing = this.publications.get(id);
+    if (existing) return existing;
+    const operation = this.publishSession(id).finally(() => this.publications.delete(id));
+    this.publications.set(id, operation);
+    return operation;
+  }
+
+  private async publishSession(id: string) {
+    const state = this.store.snapshot();
+    const chat = state.sessions.find((item) => item.id === id)!;
+    const work = workflow(chat);
+    const project = state.projects.find((item) => item.id === chat.projectId);
+    const checkout = chat.checkout;
+    const publication = work.publication;
+    if (publication?.status !== "publishing") return;
+    const { commit } = publication;
+    try {
+      if (!project || !checkout || work.review?.commit !== commit || work.review.blocking.length ||
+        await this.cleanHead(checkout.path, checkout.branch) !== commit) {
+        throw new Error("The session worktree no longer matches the verified commit.");
+      }
+      const url = await this.publish(project.path, checkout, work, commit);
+      await this.change(id, (chat, work) => {
+        work.publication = { status: "published", commit, url };
+        audit(chat, "pull_request_created", url);
+      });
+    } catch (error) {
+      const detail = safeText(error instanceof Error ? error.message : String(error), 600);
+      await this.change(id, (chat, work) => {
+        work.publication = { status: "failed", commit, detail };
+        audit(chat, "pull_request_failed", detail);
+      });
+    }
   }
 }

@@ -13,6 +13,7 @@ import { audit } from "./approvals";
 import { checkCheckoutConfig, git } from "./git";
 import { readProjectFile, validateRelativePath } from "./project-files";
 import { StateStore } from "./storage";
+import { gitHead, inspectProjectGit } from "./workspace";
 
 export function activeChat(
   state: WorkspaceState,
@@ -99,16 +100,118 @@ export async function ensureSafeDestination(
 
 export class WorktreeService {
   private previews = new Map<string, CheckoutReview>();
+  private preparing = new Map<string, Promise<Checkout | undefined>>();
 
   constructor(
     private readonly store: StateStore,
     private readonly directory: string,
   ) {}
 
+  async ensureSession(id: string): Promise<Checkout | undefined> {
+    const existing = this.preparing.get(id);
+    if (existing) return existing;
+    const preparation = this.prepareSession(id).finally(() => this.preparing.delete(id));
+    this.preparing.set(id, preparation);
+    return preparation;
+  }
+
+  private async prepareSession(id: string): Promise<Checkout | undefined> {
+    const state = this.store.snapshot();
+    const chat = state.sessions.find((item) => item.id === id);
+    if (!chat) throw new Error("Chat not found.");
+    if (chat.checkout || !chat.projectId || chat.workflow?.direct) return chat.checkout;
+    if (chat.setup?.state === "creating") throw new Error("Session worktree setup is in progress.");
+    const root = projectRoot(state, chat);
+    const project = await inspectProjectGit(root);
+    if (project.root !== root) throw new Error("The selected project folder moved.");
+    if (project.gitState !== "ready") return;
+    await mkdir(this.directory, { recursive: true, mode: 0o700 });
+    const directory = await realpath(this.directory);
+    const target = {
+      branch: `workstation/session-${id}`,
+      path: path.join(directory, id),
+    };
+    const prior = chat.setup?.checkout;
+    if (prior && prior.branch !== target.branch && await lstat(prior.path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return null;
+    })) {
+      throw new Error("Review the existing worktree from the interrupted setup before retrying.");
+    }
+    const base = prior?.branch === target.branch && prior.baseCommit
+      ? prior.baseCommit
+      : await gitHead(root);
+    if (!base) throw new Error("The project has no Git base commit.");
+    const originalBranch = prior?.branch === target.branch
+      ? prior.baseBranch
+      : (await git(root, "branch", "--show-current")).trim() || null;
+    const setup = { ...target, baseCommit: base, baseBranch: originalBranch };
+    await this.store.update((draft) => {
+      const current = draft.sessions.find((item) => item.id === id)!;
+      if (current.checkout || current.setup?.state === "creating" || current.projectId !== chat.projectId) {
+        throw new Error("The chat changed during worktree setup. Retry to continue.");
+      }
+      current.setup = { state: "creating", detail: "Preparing session worktree.", checkout: setup };
+      audit(current, "checkout_started", current.setup.detail);
+    });
+    try {
+      const saved = prior?.branch === target.branch && await lstat(target.path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error;
+        return null;
+      });
+      let checkout: Checkout;
+      if (saved) {
+        if (!saved.isDirectory() || await realpath(target.path) !== target.path ||
+          (await git(target.path, "rev-parse", "--show-toplevel")).trim() !== target.path ||
+          (await git(target.path, "rev-parse", "--path-format=absolute", "--git-common-dir")).trim() !==
+            (await git(root, "rev-parse", "--path-format=absolute", "--git-common-dir")).trim() ||
+          (await git(target.path, "branch", "--show-current")).trim() !== target.branch ||
+          await gitHead(target.path) !== base) {
+          throw new Error("The interrupted worktree setup needs inspection before retrying.");
+        }
+        checkout = { ...target, baseCommit: base, startCommit: base, baseBranch: originalBranch };
+      } else {
+        const branchCommit = prior?.branch === target.branch
+          ? await git(root, "rev-parse", "--verify", "--quiet", `refs/heads/${target.branch}`).then(
+            (value) => value.trim(), (error: { code?: number }) => {
+              if (error.code === 1) return null;
+              throw error;
+            })
+          : null;
+        if (branchCommit && branchCommit !== base) {
+          throw new Error("The session branch changed during the interrupted setup.");
+        }
+        checkout = await this.create(root, base, target, originalBranch, Boolean(branchCommit));
+      }
+      await this.store.update((draft) => {
+        const current = draft.sessions.find((item) => item.id === id)!;
+        this.recordCheckout(current, checkout);
+      });
+      return checkout;
+    } catch (error) {
+      await this.store.update((draft) => {
+        const current = draft.sessions.find((item) => item.id === id)!;
+        current.setup = {
+          state: "failed", detail: error instanceof Error ? error.message : String(error), checkout: setup,
+        };
+        audit(current, "checkout_failed", current.setup.detail);
+      });
+      throw error;
+    }
+  }
+
+  private recordCheckout(chat: WorkstationSession, checkout: Checkout) {
+    chat.checkout = checkout;
+    chat.branchName = checkout.branch;
+    chat.worktreePath = checkout.path;
+    delete chat.setup;
+    audit(chat, "checkout_ready", `${checkout.branch} · ${checkout.baseCommit}`);
+  }
+
   async preview(id: string): Promise<CheckoutReview> {
     const state = this.store.snapshot();
     const chat = activeChat(state, id);
-    if ((chat.checkout && !chat.workflow?.replaceCheckout) || chat.setup?.state === "creating") {
+    if (chat.checkout || chat.setup?.state === "creating") {
       throw new Error("This chat already has a worktree or setup in progress.");
     }
     const root = projectRoot(state, chat);
@@ -223,7 +326,6 @@ export class WorktreeService {
   ) {
     const { saved, chat, root, reviewed } = this.reviewedSelection(id, previewId, choice, files, expectedBase);
     this.previews.delete(id);
-    const previous = chat.workflow?.replaceCheckout ? chat.checkout : undefined;
     const suffix = randomUUID();
     const target = {
       branch: `workstation/session-${suffix}`,
@@ -231,7 +333,7 @@ export class WorktreeService {
     };
     await this.store.update((draft) => {
       const current = activeChat(draft, id);
-      if (current.checkout?.path !== previous?.path || current.setup?.state === "creating") {
+      if (current.checkout || current.setup?.state === "creating") {
         throw new Error("Worktree setup already started.");
       }
       current.setup = choice === "cancel"
@@ -250,14 +352,6 @@ export class WorktreeService {
     if (choice === "cancel") return this.store.snapshot();
 
     try {
-      if (previous) {
-        const branch = (await git(previous.path, "branch", "--show-current")).trim();
-        const head = (await git(previous.path, "rev-parse", "HEAD")).trim();
-        const dirty = await git(previous.path, "status", "--porcelain=v1", "--untracked-files=all");
-        if (branch !== previous.branch || head !== previous.startCommit || dirty.trim()) {
-          throw new Error("The session worktree changed. Review its changes before replacing it.");
-        }
-      }
       await checkCheckoutConfig(root);
       const base = (await git(root, "rev-parse", "--verify", "HEAD^{commit}"))
         .trim();
@@ -270,7 +364,8 @@ export class WorktreeService {
           throw new Error(`Snapshot changed: ${file.path}. Review it again.`);
         }
       }
-      const checkout = await this.create(root, base, target);
+      const baseBranch = (await git(root, "branch", "--show-current")).trim() || null;
+      const checkout = await this.create(root, base, target, baseBranch);
       for (const file of reviewed) {
         const destination = await ensureSafeDestination(
           checkout.path,
@@ -310,22 +405,16 @@ export class WorktreeService {
           "commit",
           "--allow-empty",
           "-m",
-          "Record selected session snapshot",
+          "chore: snapshot selected local files",
+          "-m",
+          reviewed.map(({ path }) => `- ${path}`).join("\n"),
         );
         checkout.startCommit = (await git(checkout.path, "rev-parse", "HEAD"))
           .trim();
       }
       await this.store.update((draft) => {
         const current = draft.sessions.find((item) => item.id === id)!;
-        current.checkout = checkout;
-        current.branchName = checkout.branch;
-        current.worktreePath = checkout.path;
-        delete current.setup;
-        if (previous && current.workflow) {
-          delete current.workflow.replaceCheckout;
-          audit(current, "checkout_replaced", `Preserved the prior branch ${previous.branch} for inspection.`);
-        }
-        audit(current, "checkout_ready", `${checkout.branch} · ${base}`);
+        this.recordCheckout(current, checkout);
         if (reviewed.length) {
           audit(
             current,
@@ -350,46 +439,12 @@ export class WorktreeService {
     return this.store.snapshot();
   }
 
-  async createTask(
-    sessionId: string,
-    taskId: string,
-    base?: string,
-  ): Promise<Checkout> {
-    const session = this.store.snapshot().sessions.find((item) =>
-      item.id === sessionId
-    );
-    const task = session?.tasks.find((item) => item.id === taskId);
-    if (!session?.checkout || !task?.owner || task.checkout) {
-      throw new Error(
-        "A session worktree and an unassigned worktree for an owned task are required.",
-      );
-    }
-    const revision = (await git(session.checkout.path, "rev-parse", "HEAD"))
-      .trim();
-    if (base && revision !== base) {
-      throw new Error("The integration baseline changed before task checkout.");
-    }
-    const suffix = randomUUID();
-    const checkout = await this.create(session.checkout.path, revision, {
-      branch: `workstation/task-${suffix}`,
-      path: path.join(this.directory, suffix),
-    });
-    await this.store.update((draft) => {
-      const chat = draft.sessions.find((item) => item.id === sessionId)!;
-      chat.tasks.find((item) => item.id === taskId)!.checkout = checkout;
-      audit(
-        chat,
-        "task_checkout_ready",
-        `${taskId} · ${checkout.branch} · ${revision}`,
-      );
-    });
-    return checkout;
-  }
-
   private async create(
     root: string,
     revision: string,
     target: { branch: string; path: string },
+    baseBranch?: string | null,
+    useExistingBranch = false,
   ): Promise<Checkout> {
     await checkCheckoutConfig(root);
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
@@ -399,16 +454,14 @@ export class WorktreeService {
       root,
       "worktree",
       "add",
-      "-b",
-      target.branch,
-      destination,
-      revision,
+      ...(useExistingBranch ? [destination, target.branch] : ["-b", target.branch, destination, revision]),
     );
     return {
       branch: target.branch,
       path: destination,
       baseCommit: revision,
       startCommit: revision,
+      baseBranch,
     };
   }
 }

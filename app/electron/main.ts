@@ -6,6 +6,7 @@ import {
   nativeTheme,
   protocol,
   session,
+  shell,
 } from "electron";
 import path from "node:path";
 import { mkdir, readFile } from "node:fs/promises";
@@ -24,6 +25,7 @@ import { runTerminalSmoke } from "./terminal-smoke";
 import { WorkspaceService } from "./workspace";
 import { WorktreeService } from "./worktrees";
 import { WorkflowService } from "./workflows";
+import { isPullRequestUrl } from "./publish-workflow";
 import { openPreview, previewScheme } from "./workflow-preview";
 
 const appScheme = "workstation-app";
@@ -139,7 +141,7 @@ app.whenReady().then(async () => {
       await readFile(path.join(__dirname, "roles", `${role}.md`), "utf8"),
     ])),
   ) as Record<typeof roles[number], string>;
-  specialists = new SpecialistChatService(store, provider, instructions, notify);
+  specialists = new SpecialistChatService(store, provider, instructions, notify, worktrees);
   workflows = new WorkflowService(
     store,
     worktrees,
@@ -150,7 +152,7 @@ app.whenReady().then(async () => {
       specialists.wake(event.sessionId);
     },
   );
-  conversations = new ConversationService(store, provider, notify, workflows, specialists);
+  conversations = new ConversationService(store, provider, notify, workflows, specialists, worktrees);
   const previews = new Map<string, { revision: string; verify: () => Promise<void> }>();
   function terminalIsVisible(id: string): boolean {
     const state = store.snapshot();
@@ -286,6 +288,20 @@ app.whenReady().then(async () => {
       return workflows.recordBrowser(id, passed, evidence);
     },
   );
+  ipcMain.handle("workflow:retry-publication", (event, id: string) => {
+    fromWindow(event);
+    return workflows.retryPublication(id);
+  });
+  ipcMain.handle("workflow:open-pr", (event, id: string) => {
+    fromWindow(event);
+    const state = store.snapshot();
+    const publication = state.sessions.find((chat) => chat.id === id && id === state.activeSessionId)
+      ?.workflow?.publication;
+    if (publication?.status !== "published" || !isPullRequestUrl(publication.url)) {
+      throw new Error("This chat has no published GitHub pull request.");
+    }
+    return shell.openExternal(publication.url);
+  });
   ipcMain.handle("workflow:diff", (event, id: string) => {
     fromWindow(event);
     return workflows.diff(id);

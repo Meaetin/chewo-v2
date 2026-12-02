@@ -57,7 +57,7 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
   const parallelWriters = parallel && !folderProject;
   const revision = work?.revisions.at(-1);
   const revisionKey = revision && JSON.stringify(revision);
-  const needsCheckout = !work?.direct && (!chat?.checkout || work?.replaceCheckout);
+  const needsCheckout = !work?.direct && !chat?.checkout;
   const shownCheckout = needsCheckout && checkoutReview?.revision === revisionKey
     ? checkoutReview?.checkout : undefined;
   const agent = work?.agents.find((item) => item.id === agentId);
@@ -233,7 +233,7 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                       onChange={(event) =>
                         setWebDependsOnBackend(event.target.checked)}
                     />{" "}
-                    Web depends on Backend integration
+                    Web depends on Backend edits
                   </span>
                 </label>
                 <label>
@@ -280,7 +280,7 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
           <>
             {!embedded && <h2>{work.request.intent}</h2>}
             {show("status") && !embedded && <p role="status">{work.stage.replaceAll("_", " ")}</p>}
-            {show("status") && !embedded && ["planning", "execution", "integration", "review"].includes(
+            {show("status") && !embedded && ["planning", "execution", "review"].includes(
               work.stage,
             ) &&
               (
@@ -319,9 +319,6 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                   <>
                     <strong>Shared contract</strong>
                     <pre className="snapshot-contents">{work.request.parallel.contract}</pre>
-                    {revision.contractCommit && (
-                      <code>{revision.contractCommit}</code>
-                    )}
                     <ul>
                       {work.request.parallel.assignments.map((task) => (
                         <li key={task.key}>
@@ -412,7 +409,7 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
               </article>
             )}
             {show("status") && work.request.parallel &&
-              ["plan_review", "execution", "integration", "blocked"].includes(
+              ["plan_review", "execution", "blocked"].includes(
                 work.stage,
               ) && (
               <details className="workflow-waiver">
@@ -576,7 +573,9 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                 disabled={busy}
                 onClick={() => void act(() => api.fixWorkflow(chat.id))}
               >
-                {work.direct && revision
+                {work.pendingEdits?.needsCommitSubject
+                  ? "Retry review"
+                  : work.direct && revision
                   ? "Review fix plan"
                   : chat.checkout || work.direct
                     ? (revision

@@ -52,6 +52,7 @@ export class StateStore {
       this.state.terminals.some((terminal) => terminal.endedAt === null) ||
       this.state.sessions.some((chat) =>
         chat.setup?.state === "creating" ||
+        chat.workflow?.publication?.status === "publishing" ||
         chat.messages.some((message) => message.question?.status === "waiting") ||
         chat.specialists?.some((agent) => agent.status === "running" || agent.status === "waiting") ||
         chat.messages.some((message) => message.delivery?.status === "queued" || message.delivery?.status === "starting") ||
@@ -73,6 +74,12 @@ export class StateStore {
         }
         for (const chat of draft.sessions) {
           const work = chat.workflow;
+          if (work?.publication?.status === "publishing") {
+            work.publication = {
+              status: "failed", commit: work.publication.commit,
+              detail: "The app closed while publishing. Retry to look up the pull request or finish creating it.",
+            };
+          }
           const interrupted = new Set<string>();
           for (const specialist of chat.specialists ?? []) {
             if (specialist.status !== "running" && specialist.status !== "waiting") continue;
@@ -108,7 +115,7 @@ export class StateStore {
               task.status = "failed";
               if (task.integration) {
                 task.integration.detail =
-                  "Interrupted before the task commit was recorded.";
+                  "Interrupted before the task edits were recorded.";
               }
             }
             chat.audit.push({

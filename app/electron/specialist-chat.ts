@@ -7,7 +7,7 @@ import { rejectCredential, safeText, validateProviderSelection, type Conversatio
 import type { ProviderSelection } from "../src/shared/provider-controls";
 import { projectChatTools, sharedChatReplyStyle } from "./project-chat";
 import type { StateStore } from "./storage";
-import { activeChat } from "./worktrees";
+import { activeChat, type WorktreeService } from "./worktrees";
 
 type Run = { controller: AbortController; done: Promise<void> };
 type Question = {
@@ -41,6 +41,7 @@ export class SpecialistChatService {
     private readonly provider: ConversationProvider,
     private readonly roles: Partial<Record<SpecialistRole, string>>,
     private readonly notify: (event: ConversationUpdate) => void,
+    private readonly worktrees?: WorktreeService,
   ) {}
 
   async send(sessionId: string, role: SpecialistRole, text: string, files?: unknown, selection?: ProviderSelection) {
@@ -249,8 +250,10 @@ export class SpecialistChatService {
     const questionLifetime = new AbortController();
     const questionSignal = AbortSignal.any([signal, questionLifetime.signal]);
     try {
+      const checkout = await this.worktrees?.ensureSession(sessionId) ?? chat.checkout;
+      signal.throwIfAborted();
       const project = this.store.snapshot().projects.find((item) => item.id === chat.projectId);
-      const root = project ? chat.checkout?.path ?? project.path : undefined;
+      const root = project ? checkout?.path ?? project.path : undefined;
       const attachments = validateAttachments(message.attachments);
       const files = attachmentContext(attachments);
       const reconnect = Boolean(agent.threadId && !agent.questionTools);

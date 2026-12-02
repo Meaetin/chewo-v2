@@ -1,3 +1,4 @@
+import { ProjectCommandCard } from "./ProjectCommandCard";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent } from "react";
 import { Hash } from "lucide-react";
@@ -70,6 +71,9 @@ function chatStatus(chat: WorkstationSession | undefined): { label: string; tone
   if (!chat) return;
   const waiting = chat.messages.filter((message) => message.question?.status === "waiting").length;
   if (waiting) return { label: waiting === 1 ? "1 question needs you" : `${waiting} questions need you`, tone: "warning" };
+  if (chat.approvals?.some((item) => item.scope.action === "project_command" && item.status === "pending")) {
+    return { label: "Command approval needed", tone: "warning" };
+  }
   const workflow = chat.workflow;
   switch (workflow?.stage) {
     case "plan_review": return { label: "Awaiting plan approval", tone: "warning" };
@@ -939,6 +943,7 @@ export function WorkspaceApp(
                   <Conversation className="live-conversation paper-chat-scroll">
                     <ConversationContent className="paper-chat-lane paper-chat-transcript">
                       {chat.messages.map((item) => {
+                        if (item.command) return <ProjectCommandCard key={item.id} chat={chat} message={item} onState={setState} />;
                         if (item.workflow) {
                           const card = (
                             <WorkflowTranscriptItem

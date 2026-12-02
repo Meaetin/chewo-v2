@@ -38,6 +38,7 @@ export class ApprovalGate {
   async propose(
     sessionId: string,
     scope: ApprovalScope,
+    onProposed?: (chat: WorkstationSession, approval: ActionApproval) => void,
   ): Promise<ActionApproval> {
     const record: ActionApproval = {
       id: randomUUID(),
@@ -50,6 +51,7 @@ export class ApprovalGate {
       if (!chat) throw new Error("Chat not found.");
       (chat.approvals ??= []).push(record);
       audit(chat, "approval_requested", `${scope.action} · ${record.id}`);
+      onProposed?.(chat, record);
     });
     return record;
   }

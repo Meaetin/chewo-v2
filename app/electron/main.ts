@@ -17,6 +17,7 @@ import type { ProviderSelection } from "../src/shared/provider-controls";
 import { specialistRoles, type SpecialistRole } from "../src/shared/agent-roster";
 import { CodexProvider } from "./codex";
 import { ConversationService } from "./conversations";
+import { ProjectCommandService } from "./project-commands";
 import { SpecialistChatService } from "./specialist-chat";
 import { listProjectFiles, readProjectFile } from "./project-files";
 import { StateStore } from "./storage";
@@ -141,7 +142,8 @@ app.whenReady().then(async () => {
       await readFile(path.join(__dirname, "roles", `${role}.md`), "utf8"),
     ])),
   ) as Record<typeof roles[number], string>;
-  specialists = new SpecialistChatService(store, provider, instructions, notify, worktrees);
+  const commands = new ProjectCommandService(store, notify);
+  specialists = new SpecialistChatService(store, provider, instructions, notify, worktrees, commands);
   workflows = new WorkflowService(
     store,
     worktrees,
@@ -151,8 +153,10 @@ app.whenReady().then(async () => {
       notify(event);
       specialists.wake(event.sessionId);
     },
+    undefined,
+    commands,
   );
-  conversations = new ConversationService(store, provider, notify, workflows, specialists, worktrees);
+  conversations = new ConversationService(store, provider, notify, workflows, specialists, worktrees, commands);
   const previews = new Map<string, { revision: string; verify: () => Promise<void> }>();
   function terminalIsVisible(id: string): boolean {
     const state = store.snapshot();
@@ -329,6 +333,10 @@ app.whenReady().then(async () => {
   ipcMain.handle("specialist:stop", (event, id: string, agentId: string) => {
     fromWindow(event);
     return specialists.stop(id, agentId);
+  });
+  ipcMain.handle("command:decide", (event, id: string, approvalId: string, approved: boolean) => {
+    fromWindow(event);
+    return commands.decide(id, approvalId, approved);
   });
   ipcMain.handle("provider:retry", (event, id: string) => {
     fromWindow(event);

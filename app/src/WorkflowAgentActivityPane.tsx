@@ -1,3 +1,4 @@
+import { ProjectCommandCard } from "./ProjectCommandCard";
 import { useEffect, useRef, useState } from "react";
 import { AgentActivityTimeline } from "./AgentActivityTimeline";
 import { AssistantMessage } from "./AssistantMessage";
@@ -53,7 +54,9 @@ export function WorkflowAgentActivityPane({ chat, agent, onBack, onState }: {
         onStop={active ? () => void act(() => window.workstation.stopWorkflowAgent(chat.id, agent.id)) : undefined} />
       <Conversation className="live-conversation paper-chat-scroll">
         <ConversationContent className="paper-chat-lane paper-activity-transcript">
-          <AgentActivityTimeline messages={messages} operations={operations} renderMessage={(message) => (
+          <AgentActivityTimeline messages={messages} operations={operations} renderMessage={(message) => message.command
+            ? <ProjectCommandCard chat={chat} message={message} onState={onState} />
+            : (
               <ChatRow at={message.createdAt} role={message.agentId === agent.id ? agent.role : "orchestrator"}
                 mine={message.role === "user"} card={Boolean(message.question)}>
                 {message.question && (

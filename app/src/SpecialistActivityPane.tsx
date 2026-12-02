@@ -1,3 +1,4 @@
+import { ProjectCommandCard } from "./ProjectCommandCard";
 import { useEffect, useRef, useState } from "react";
 import { AgentActivityTimeline } from "./AgentActivityTimeline";
 import { MessageAttachments, readChatFiles } from "./ChatAttachments";
@@ -51,6 +52,7 @@ export function SpecialistActivityPane({ chat, agent, onBack, onState }: {
         <ConversationContent className="paper-chat-lane paper-activity-transcript">
           {!messages.length && !operations.length && <p className="paper-chat-muted">No activity was recorded.</p>}
           <AgentActivityTimeline messages={messages} operations={operations} renderMessage={(message) => {
+            if (message.command) return <ProjectCommandCard chat={chat} message={message} onState={onState} />;
             if (message.role === "system") {
               return <ChatEvent>{message.text}</ChatEvent>;
             }

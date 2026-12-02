@@ -655,7 +655,7 @@ for (const gitState of ["none", "unborn"] as const) {
         status: async () => ({ ready: true, detail: "Fixture provider" }),
         async run(input) {
           await input.started("fixture-thread", "fixture-turn");
-          if (input.tools) {
+          if (!input.outputSchema && input.tools) {
             assert.match(input.instructions!, /Git initialization and commits are optional/);
             await input.tools.find((tool) => tool.name === "propose_project_change")!.invoke({
               intent: input.prompt,
@@ -735,7 +735,7 @@ test("project chats start at the latest commit and keep one checkout through pla
     status: async () => ({ ready: true, detail: "Fixture provider" }),
     async run(input) {
       await input.started("fixture-thread", "fixture-turn");
-      if (input.tools) {
+      if (!input.outputSchema && input.tools) {
         const read = input.tools.find((tool) => tool.name === "read_project_file")!;
         assert.equal(await read.invoke({ path: "button.mjs" }), buttonSource);
         await assert.rejects(read.invoke({ path: "../outside.txt" }));
@@ -1195,7 +1195,7 @@ test("retrying an interrupted writer after reopening restores its plan, source, 
   const provider: import("../electron/codex").ConversationProvider = {
     status: async () => ({ ready: true, detail: "Fixture" }),
     async run(input) {
-      if (input.tools) {
+      if (!input.outputSchema && input.tools) {
         await input.tools.find((tool) => tool.name === "propose_project_change")!.invoke({
           intent: "Update the Save button.", note, criteria, files: ["button.mjs"],
         });

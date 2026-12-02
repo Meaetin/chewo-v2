@@ -124,6 +124,7 @@ export class StateStore {
             for (const agent of work.agents) {
               if (agent.status === "running" || agent.status === "waiting") {
                 agent.status = "failed";
+                if (agent.threadId) agent.interrupted = true;
               }
             }
             for (const task of chat.tasks) {

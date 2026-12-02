@@ -29,7 +29,7 @@ export type Message = {
   createdAt: string;
   replyTo?: string;
   workflow?: WorkflowChatItem;
-  command?: { approvalId: string; reason: string; result?: CommandResult };
+  command?: { approvalId: string; reason: string; automatic?: boolean; result?: CommandResult };
   question?: {
     status: "waiting" | "answered" | "closed";
     speaker?: string;
@@ -139,11 +139,14 @@ export type AuditEvent = {
   detail: string;
 };
 
+export type CommandApprovalMode = "ask" | "automatic";
+
 export type WorkstationSession = {
   id: string;
   projectId: string | null;
   provider: "codex";
   mode?: "auto" | "ask";
+  commandApprovalMode?: CommandApprovalMode;
   title: string;
   branchName: string | null;
   worktreePath: string | null;
@@ -215,6 +218,7 @@ export type WorkflowAgent = {
   task: string;
   taskId?: string;
   status: "running" | "waiting" | "done" | "failed" | "stopped";
+  interrupted?: boolean;
   threadId?: string;
   turnId?: string;
   transcript: string[];
@@ -257,6 +261,7 @@ export type WorkflowRecord = {
   stage: WorkflowStage;
   revisions: PlanRevision[];
   planMessageId?: string;
+  activeTaskIds?: string[];
   sourceMessageId?: string;
   sourceFiles?: string[];
   pendingEdits?: { head: string; tree: string; needsCommitSubject?: boolean };
@@ -354,6 +359,7 @@ export interface WorkstationBridge {
   addUserMessage(sessionId: string, text: string): Promise<WorkspaceState>;
   getProviderControls(): Promise<ProviderControls>;
   decideProjectCommand(sessionId: string, approvalId: string, approved: boolean): Promise<WorkspaceState>;
+  setCommandApprovalMode(sessionId: string, mode: CommandApprovalMode): Promise<WorkspaceState>;
   sendToProvider(sessionId: string, text: string, attachments?: ChatAttachment[], selection?: ProviderSelection): Promise<WorkspaceState>;
   sendToSpecialist(sessionId: string, role: SpecialistRole, text: string, attachments?: ChatAttachment[], selection?: ProviderSelection): Promise<WorkspaceState>;
   answerSpecialist(sessionId: string, questionId: string, text: string): Promise<void>;

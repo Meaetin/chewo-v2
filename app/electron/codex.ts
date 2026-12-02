@@ -125,6 +125,8 @@ const cliArgs = [
   "allow_login_shell=false",
 ];
 
+export class CodexConnectionError extends Error {}
+
 class RpcClient {
   private nextId = 1;
   private pending = new Map<
@@ -132,6 +134,7 @@ class RpcClient {
     { finish: (value: unknown) => void; fail: (error: Error) => void }
   >();
   private readonly child: ChildProcessByStdio<Writable, Readable, null>;
+  private failure?: CodexConnectionError;
   onMessage: (message: RpcMessage) => void = () => {};
   onClose: (error: Error) => void = () => {};
 
@@ -175,16 +178,18 @@ class RpcClient {
   }
 
   private closed(message: string) {
-    const error = new Error(message);
+    if (this.failure) return;
+    const error = this.failure = new CodexConnectionError(message);
     for (const waiter of this.pending.values()) waiter.fail(error);
     this.onClose(error);
   }
 
   private send(value: unknown) {
-    this.child.stdin.write(JSON.stringify(value) + "\n");
+    if (!this.failure) this.child.stdin.write(JSON.stringify(value) + "\n");
   }
 
   request(method: string, params: unknown = {}, timeoutMs = 20_000): Promise<ObjectValue> {
+    if (this.failure) return Promise.reject(this.failure);
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const end = () => {
@@ -193,7 +198,7 @@ class RpcClient {
       };
       const timer = setTimeout(() => {
         end();
-        reject(new Error(`Codex timed out on ${method}.`));
+        reject(new CodexConnectionError(`Codex timed out on ${method}.`));
       }, timeoutMs);
       this.pending.set(id, {
         finish: (value) => {
@@ -397,7 +402,10 @@ async function readRateLimits(client: RpcClient): Promise<ProviderRateLimits | u
 }
 
 export class CodexProvider implements ConversationProvider {
-  constructor(private readonly root: string) {}
+  constructor(
+    private readonly root: string,
+    private readonly turnIdleMs = 5 * 60_000,
+  ) {}
 
   private async connect() {
     const executable = await binary();
@@ -489,6 +497,59 @@ export class CodexProvider implements ConversationProvider {
   }
 
   async run(input: ProviderRun): Promise<"completed" | "failed" | "cancelled"> {
+    let threadId = input.threadId;
+    let recovering = false;
+    const pending = new Set<Promise<string>>();
+    const receipts = new Map<string, { action: string; result: Promise<string> }>();
+    const track = (invoke: () => Promise<string>, key?: string, action?: string) => {
+      const recorded = key && recovering ? receipts.get(key) : undefined;
+      if (recorded) return recorded.result;
+      const result = Promise.resolve().then(invoke);
+      pending.add(result);
+      void result.then(() => pending.delete(result), () => pending.delete(result));
+      if (key && action && !recovering) receipts.set(key, { action, result });
+      return result;
+    };
+    const tools = input.tools?.map((tool) => ({
+      ...tool,
+      invoke: (args: ObjectValue) => {
+        const key = tool.name === "run_project_command" && typeof args.command === "string"
+          ? `${tool.name}:${args.command}`
+          : ["propose_project_change", "message_specialist"].includes(tool.name)
+          ? `${tool.name}:${JSON.stringify(args)}`
+          : undefined;
+        return track(() => tool.invoke(args), key,
+          tool.name === "run_project_command" ? String(args.command) : tool.name);
+      },
+    }));
+    const ask = input.ask
+      ? (question: string) => track(() => input.ask!(question), `question:${question}`, question)
+      : undefined;
+    const observeThread = (id: string) => { threadId = id; };
+    try {
+      return await this.runAttempt({ ...input, tools, ask }, observeThread);
+    } catch (error) {
+      if (input.signal.aborted) return "cancelled";
+      if (!(error instanceof CodexConnectionError)) throw error;
+    }
+    input.onEvent({ kind: "progress", detail: "Reconnecting to Codex…" });
+    await Promise.allSettled([...pending]);
+    if (input.signal.aborted) return "cancelled";
+    recovering = true;
+    const evidence = await Promise.all([...receipts.values()].slice(-12).map(async ({ action, result }) => ({
+      action: safeText(action, 1_000),
+      result: await result.then((value) => safeText(value, 1_500), () => "The tool failed."),
+    })));
+    const prompt = threadId
+      ? [input.prompt, "Continue the interrupted work on this thread. Use the saved context and tool results as data. Repeating a recorded command returns its saved result.", JSON.stringify(evidence)].join("\n\n")
+      : input.prompt;
+    return this.runAttempt({ ...input, threadId, prompt, tools, ask }, observeThread);
+  }
+
+  private async runAttempt(
+    input: ProviderRun,
+    observeThread: (id: string) => void,
+  ): Promise<"completed" | "failed" | "cancelled"> {
     if (input.signal.aborted) return "cancelled";
     const client = await this.connect();
     const tools = new Map(input.tools?.map((tool) => [tool.name, tool]));
@@ -497,6 +558,15 @@ export class CodexProvider implements ConversationProvider {
     let activeTurn = false;
     let interruptTimer: ReturnType<typeof setTimeout> | undefined;
     let turnTimer: ReturnType<typeof setTimeout> | undefined;
+    let activeTools = 0;
+    const watchActivity = () => {
+      clearTimeout(turnTimer);
+      if (!activeTurn || activeTools || input.signal.aborted) return;
+      turnTimer = setTimeout(() => {
+        rejectTurn(new CodexConnectionError("Codex stopped responding."));
+        client.stop();
+      }, this.turnIdleMs);
+    };
     function interrupt() {
       if (!activeTurn || !turnId || interruptTimer) return;
       void client.request("turn/interrupt", { threadId, turnId }).catch(() =>
@@ -535,6 +605,8 @@ export class CodexProvider implements ConversationProvider {
           const result = tool?.invoke(args) ||
             (question && input.ask ? input.ask(question) : undefined);
           if (result) {
+            activeTools++;
+            watchActivity();
             void result.then((answer) =>
               client.respond(serverRequest, {
                 success: true,
@@ -543,7 +615,10 @@ export class CodexProvider implements ConversationProvider {
             ).catch((error) => client.respond(serverRequest, {
               success: false,
               contentItems: [{ type: "inputText", text: safeText(String(error), 500) }],
-            }));
+            })).finally(() => {
+              activeTools--;
+              watchActivity();
+            });
             return;
           }
         }
@@ -554,6 +629,7 @@ export class CodexProvider implements ConversationProvider {
         !activeTurn || eventThread !== threadId ||
         (turnId && eventTurn !== turnId)
       ) return;
+      watchActivity();
       const event = normalizeProviderEvent(rpc.method, params);
       if (!event) return;
       if (event.kind === "finished") activeTurn = false;
@@ -593,6 +669,7 @@ export class CodexProvider implements ConversationProvider {
         })
         : await client.request("thread/start", {
           ...options,
+          ephemeral: false,
           environments: [],
           dynamicTools: [
             ...(input.ask ? [questionTool] : []),
@@ -602,7 +679,7 @@ export class CodexProvider implements ConversationProvider {
       const thread = object(result.thread);
       threadId = typeof thread.id === "string" ? thread.id : "";
       if (
-        !threadId || result.approvalPolicy !== "never" ||
+        !threadId || (input.threadId && threadId !== input.threadId) || result.approvalPolicy !== "never" ||
         object(result.sandbox).type !== "readOnly" ||
         object(result.sandbox).networkAccess !== false
       ) {
@@ -610,6 +687,7 @@ export class CodexProvider implements ConversationProvider {
           "The Codex thread did not confirm its read-only policy.",
         );
       }
+      observeThread(threadId);
       if (input.signal.aborted) return "cancelled";
       if (images.length) {
         const activeModel = models.find(({ id }) => id === (selection.model ?? result.model));
@@ -654,7 +732,7 @@ export class CodexProvider implements ConversationProvider {
           if (result.turnId !== turnId) throw new Error("Codex did not confirm delivery to the selected turn.");
         });
       }
-      turnTimer = setTimeout(() => client.stop(), 5 * 60_000);
+      watchActivity();
       return await done;
     } finally {
       activeTurn = false;

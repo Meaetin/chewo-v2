@@ -6,6 +6,8 @@ import type { ConversationProvider } from "../electron/codex";
 import { ConversationService } from "../electron/conversations";
 import { ProjectCommandService } from "../electron/project-commands";
 import { StateStore } from "../electron/storage";
+import { WorkspaceService } from "../electron/workspace";
+
 import { createWorkflowFixture, waitUntil } from "./workflow-fixture";
 
 const notRunning: ConversationProvider = {
@@ -120,6 +122,40 @@ test("declined and interrupted commands stay closed and stopping a running comma
   } finally {
     controller.abort();
     await Promise.allSettled(requests);
+    await cleanup();
+  }
+});
+
+test("automatic shell approval is remembered in one chat and can be turned off", async () => {
+  const { filename, store, sessionId, worktree, cleanup } = await createWorkflowFixture(notRunning);
+  const commands = new ProjectCommandService(store, () => {});
+  const workspace = new WorkspaceService(store);
+  const controller = new AbortController();
+  const tool = commands.tool(sessionId, worktree, controller.signal);
+  let pending: Promise<unknown> | undefined;
+  try {
+    await commands.setMode(sessionId, "automatic");
+    const output = JSON.parse(await tool.invoke({ command: "printf auto", reason: "Print a fixture label." }));
+    assert.equal(output.output, "auto");
+    const reopened = (await new StateStore(filename).load()).sessions[0]!;
+    assert.equal(reopened.commandApprovalMode, "automatic");
+    assert.equal(reopened.approvals?.[0]?.status, "used");
+    assert.equal(reopened.messages.at(-1)?.command?.automatic, true);
+
+    const next = await workspace.createSession(store.snapshot().activeProjectId);
+    assert.equal(next.sessions.find(({ id }) => id === next.activeSessionId)?.commandApprovalMode, undefined);
+    await workspace.selectSession(sessionId);
+    await commands.setMode(sessionId, "ask");
+
+    pending = tool.invoke({ command: "touch mode-test", reason: "Exercise the restored approval requirement." });
+    await waitUntil(() => store.snapshot().sessions[0]?.approvals?.at(-1)?.status === "pending", 5_000);
+    await assert.rejects(access(path.join(worktree, "mode-test")), { code: "ENOENT" });
+    const approvalId = store.snapshot().sessions[0]!.approvals!.at(-1)!.id;
+    await commands.decide(sessionId, approvalId, false);
+    assert.match(String(await pending), /declined/);
+  } finally {
+    controller.abort();
+    await pending?.catch(() => {});
     await cleanup();
   }
 });

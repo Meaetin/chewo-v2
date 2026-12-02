@@ -841,6 +841,22 @@ export function WorkspaceApp(
             </div>
             )}
             <div className="pane-header-actions">
+              {pane.kind === "chat" && chat?.projectId && (
+                <select
+                  aria-label="Shell command approvals"
+                  title="Applies to new shell commands in this chat. Automatic commands run with your terminal permissions."
+                  className="shell-approval-select composer-context-select"
+                  value={chat.commandApprovalMode ?? "ask"}
+                  onChange={(event) => {
+                    const mode = event.target.value === "automatic" ? "automatic" : "ask";
+                    void window.workstation.setCommandApprovalMode(chat.id, mode)
+                      .then(setState).catch((error) => notify(errorText(error)));
+                  }}
+                >
+                  <option value="ask">Ask before shell commands</option>
+                  <option value="automatic">Run shell automatically</option>
+                </select>
+              )}
               {pane.kind === "chat" && headingStatus && (
                 chat && workflowRunning ? (
                   <details className="paper-run-controls">

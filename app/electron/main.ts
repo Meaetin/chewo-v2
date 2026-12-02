@@ -334,6 +334,10 @@ app.whenReady().then(async () => {
     fromWindow(event);
     return specialists.stop(id, agentId);
   });
+  ipcMain.handle("command:set-mode", (event, id: string, mode: "ask" | "automatic") => {
+    fromWindow(event);
+    return commands.setMode(id, mode);
+  });
   ipcMain.handle("command:decide", (event, id: string, approvalId: string, approved: boolean) => {
     fromWindow(event);
     return commands.decide(id, approvalId, approved);

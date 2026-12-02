@@ -50,8 +50,8 @@ export class ApprovalGate {
       const chat = draft.sessions.find((item) => item.id === sessionId);
       if (!chat) throw new Error("Chat not found.");
       (chat.approvals ??= []).push(record);
-      audit(chat, "approval_requested", `${scope.action} · ${record.id}`);
       onProposed?.(chat, record);
+      audit(chat, record.status === "approved" ? "approval_automatic" : "approval_requested", `${scope.action} · ${record.id}`);
     });
     return record;
   }

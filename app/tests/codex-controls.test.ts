@@ -11,7 +11,7 @@ const image = {
   base64: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
 };
 
-async function withCodexFixture(run: (provider: CodexProvider) => Promise<void>) {
+async function withCodexFixture(run: (provider: CodexProvider) => Promise<void>, turnIdleMs?: number) {
   const temp = await mkdtemp(path.join(os.tmpdir(), "aw-codex-controls-"));
   const originalPath = process.env.PATH;
   const codex = path.join(temp, "codex");
@@ -33,6 +33,16 @@ const finishTurn = (threadId, status) => console.log(JSON.stringify({
   params: { threadId, turn: { id: "new-turn", status } },
 }));
 let steeredTurn;
+let toolTurn;
+const askForCommand = (threadId, mode) => {
+  toolTurn = { threadId, mode };
+  console.log(JSON.stringify({
+    id: "shell-call",
+    method: "item/tool/call",
+    params: { threadId, turnId: "new-turn", tool: "run_project_command",
+      arguments: { command: "printf example", reason: mode } },
+  }));
+};
 const outcomes = {
   initialize: () => ({}),
   "config/read": () => ({ config: { mcp_servers: {}, features: Object.fromEntries(features), web_search: "disabled", model_provider: "openai" } }),
@@ -68,7 +78,15 @@ const outcomes = {
     if (input[0].text === expectedImageInput[0].text && JSON.stringify(input) !== JSON.stringify(expectedImageInput)) {
       throw new Error("image was not sent as a separate native input");
     }
-    if (input[0].text === "Wait for a steering message.") {
+    if (input[0].text === "Wait for a command approval.") {
+      setImmediate(() => askForCommand(threadId, "wait"));
+    } else if (input[0].text === "Recover an interrupted command.") {
+      setImmediate(() => askForCommand(threadId, "disconnect"));
+    } else if (input[0].text.startsWith("Recover an interrupted command.") &&
+      input[0].text.includes("saved context and tool results") &&
+      input[0].text.includes("previous command result")) {
+      setImmediate(() => askForCommand(threadId, "resume"));
+    } else if (input[0].text === "Wait for a steering message.") {
       steeredTurn = setTimeout(() => finishTurn(threadId, "failed"), 500);
     } else setImmediate(() => {
       const sendContext = (threadId, modelContextWindow) => console.log(JSON.stringify({
@@ -93,8 +111,14 @@ const outcomes = {
   },
 };
 createInterface({ input: process.stdin }).on("line", (line) => {
-  const { id, method, params } = JSON.parse(line);
+  const { id, method, params, result } = JSON.parse(line);
   if (id === undefined) return;
+  if (id === "shell-call" && !method && toolTurn) {
+    if (!result?.success || result.contentItems[0].text !== "previous command result") process.exit(2);
+    if (toolTurn.mode === "disconnect") process.exit(1);
+    finishTurn(toolTurn.threadId, "completed");
+    return;
+  }
   try {
     console.log(JSON.stringify({ id, result: outcomes[method](params) }));
   } catch {
@@ -103,7 +127,7 @@ createInterface({ input: process.stdin }).on("line", (line) => {
 });
 `, { mode: 0o700 });
     process.env.PATH = temp + path.delimiter + (originalPath ?? "");
-    await run(new CodexProvider(temp));
+    await run(new CodexProvider(temp, turnIdleMs));
   } finally {
     if (originalPath === undefined) delete process.env.PATH;
     else process.env.PATH = originalPath;
@@ -225,5 +249,58 @@ test("Codex delivers a steering message to the bound turn and rejects it after c
     await delivery;
     assert.equal(status, "completed");
     await assert.rejects(sendSteering("Keep the current layout."), /turn.*no longer active/i);
+  });
+});
+
+test("the Codex idle timeout pauses while the user is deciding on a command", async () => {
+  await withCodexFixture(async (provider) => {
+    let toolCalls = 0;
+    const result = await provider.run({
+      threadId: "existing-thread",
+      model: "model-alpha",
+      effort: "low",
+      prompt: "Wait for a command approval.",
+      tools: [{
+        name: "run_project_command", type: "function", description: "Fixture", inputSchema: {},
+        async invoke() {
+          toolCalls++;
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          return "previous command result";
+        },
+      }],
+      started: async () => {},
+      onEvent: () => {},
+      signal: new AbortController().signal,
+    });
+    assert.equal(result, "completed");
+    assert.equal(toolCalls, 1);
+  }, 150);
+});
+
+test("Codex reconnects to the same thread and returns saved command output without running it again", async () => {
+  await withCodexFixture(async (provider) => {
+    let toolCalls = 0;
+    const starts: string[] = [];
+    const events: ProviderEvent[] = [];
+    const result = await provider.run({
+      threadId: "existing-thread",
+      model: "model-alpha",
+      effort: "low",
+      prompt: "Recover an interrupted command.",
+      tools: [{
+        name: "run_project_command", type: "function", description: "Fixture", inputSchema: {},
+        async invoke() {
+          toolCalls++;
+          return "previous command result";
+        },
+      }],
+      started: async (id) => { starts.push(id); },
+      onEvent: (event) => events.push(event),
+      signal: new AbortController().signal,
+    });
+    assert.equal(result, "completed");
+    assert.equal(toolCalls, 1);
+    assert.deepEqual(starts, ["existing-thread", "existing-thread"]);
+    assert.ok(events.some((event) => event.kind === "progress" && event.detail.includes("Reconnecting")));
   });
 });

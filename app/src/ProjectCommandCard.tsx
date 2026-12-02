@@ -56,6 +56,7 @@ export function ProjectCommandCard({ chat, message, onState }: {
           </div>
         </>
       )}
+      {command.automatic && <p className="paper-chat-muted">Automatic approval</p>}
       {result?.detail && <p>{result.detail}</p>}
       {result && result.exitCode !== null && <p className="paper-chat-muted">Exit code {result.exitCode}</p>}
       {result?.output && <details><summary>Command output</summary><pre className="snapshot-contents">{result.output}</pre></details>}

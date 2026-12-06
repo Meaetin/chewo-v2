@@ -32,7 +32,7 @@ npm run smoke
 npm start
 ```
 
-`npm test` covers saved state, file boundaries, Git isolation, approval enforcement, credential-like input rejection, and workflow failure recovery. `npm run test:terminal` verifies two real PTYs and persisted history. `npm run smoke` checks Electron startup in a disposable profile. The provider and workflow tests use the signed-in Codex CLI and send synthetic fixture data. Add `--pending-check` after `--parallel` to leave the check approval for the desktop. The script prints a disposable profile path that can be passed to the packaged executable with `--user-data-dir`.
+`npm test` covers saved state, file boundaries, Git isolation, approval enforcement, credential-like input rejection, and workflow failure recovery. `npm run test:terminal` verifies real PTY teardown, sibling isolation, restart persistence, and the terminal controls in both themes at 860px. `npm run smoke` checks Electron startup in a disposable profile. The provider and workflow tests use the signed-in Codex CLI and send synthetic fixture data. Add `--pending-check` after `--parallel` to leave the check approval for the desktop. The script prints a disposable profile path that can be passed to the packaged executable with `--user-data-dir`.
 
 `npm run package:macos` makes a signed app, zip, and SHA-256 file under `app/release` using an available Developer ID Application or Apple Development identity. `npm run package:macos -- --ad-hoc` makes a labeled local development build. The release was signed with Apple Development for use on this Mac.
 
@@ -46,7 +46,9 @@ For concurrent Web and Backend work, the plan records separate files and a share
 
 The file tree refreshes every five seconds; an open text file refreshes every 1.5 seconds or when **Refresh** is pressed. Browsing is limited to 1,200 entries and six levels. File reads are limited to 512 KiB, stay inside the selected project, and omit `.git`, dependency/build folders, common credential files, and symlinks from the tree.
 
-The **+** button in the main header opens a user-operated shell in the right rail. **Send to main pane** moves the same live process into the center; new terminals then open as tabs. **Main chat** returns to the conversation, and the terminal-count button reopens the pane. Closing the app ends its PTYs and saves their last 256 KiB of output. Reopening displays them as ended with their saved history. Terminal commands run with your user permissions. In a project chat, agents can request shell commands, including `gh issue list`. Chewo shows the exact command and working directory. Select **Run command** to execute it with your terminal permissions and return the output to the agent. **Run shell automatically** in the chat header applies to new commands in that chat and still records their output. New chats ask before running commands. Chewo reconnects to the saved Codex thread when the connection drops.
+The **+** button in the main header opens a user-operated shell in the right rail. **Send to main pane** moves the same live process into the center. New terminals then open as tabs. **Main chat** returns to the conversation, and the terminal-count button reopens the pane. **End terminal** is available in both panes. Ending a terminal, exiting its shell, or closing the app stops the PTY and retains up to 256 KiB of output and the exit reason in the saved workspace. Only live terminals appear in the workspace, including after reopening. Terminal commands run with your user permissions.
+
+In a project chat, agents can request shell commands, including `gh issue list`. Chewo shows the exact command and working directory. Select **Run command** to execute it with your terminal permissions and return the output to the agent. **Run shell automatically** in the chat header applies to new commands in that chat and still records their output. New chats ask before running commands. Chewo reconnects to the saved Codex thread when the connection drops.
 
 ## Data and backup
 
@@ -63,7 +65,7 @@ The local release uses Codex CLI 0.171.0. Claude remains unavailable because the
 1. Add two disposable Git projects. Create two chats in one and a chat in the other; send messages, switch projects, adjust the right rail, switch theme, quit, and reopen. Confirm project, active chat, messages, rail width, and theme return.
 2. Open a file, edit it outside the app, and confirm the main pane updates. Confirm folders form the correct hierarchy and the main header remains visible.
 3. Start two terminals, type `pwd` in each, move one to the main pane, switch tabs, return to chat, and reopen the terminal pane. Confirm each process and output remains distinct.
-4. Quit and reopen. Confirm saved terminal output is visible and every old terminal is labeled **ended**. Start a new terminal and confirm it is live.
-5. Repeat the pane and terminal controls near the 860px minimum width using keyboard focus, Enter, and the right-rail separator’s arrow keys.
+4. End a right-rail terminal using the keyboard. In the main pane, type `exit` in the active terminal and confirm a live sibling is selected. End the last main-pane terminal and confirm Main chat returns. Quit with another terminal still running and confirm it does not reappear on restart.
+5. Repeat the terminal controls in light and dark themes at the 860px minimum width. Check that keyboard focus is visible on **End terminal** and that the right-rail separator still responds to arrow keys.
 
 The Phase 2 window review passed at normal and narrow widths. [Phase 2 report](../PHASE_2_REPORT.md)

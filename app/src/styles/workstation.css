@@ -163,6 +163,12 @@ button:focus-visible, input:not([data-slot]):focus-visible { outline: 2px solid 
 .side-terminal-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 9px 4px; color: #dce9df; font-size: 9px; }
 .side-terminal-move { border: 1px solid #6a8b76; border-radius: 4px; background: #36523e; color: #d4e7d7; padding: 4px 6px; font-size: 8px; font-weight: 700; white-space: nowrap; }
 .side-terminal-move:hover { background: #42664a; }
+.side-terminal-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-terminal-actions { display: flex; flex: none; flex-wrap: wrap; justify-content: flex-end; max-width: 75%; gap: 4px; }
+.side-terminal-actions .side-terminal-move { min-height: 24px; }
+.side-terminal-end { min-height: 24px; border: 1px solid #a47d77; border-radius: 4px; background: #513c3c; color: #f6e2df; padding: 4px 6px; font-size: 9px; font-weight: 700; white-space: nowrap; }
+.side-terminal-end:hover { background: #684947; }
+.side-terminal-end:focus-visible { outline-color: #f1c4b8; }
 .side-terminal-location { padding: 0 9px 6px; color: #9fc3a9; font-family: "IBM Plex Mono", Menlo, monospace; font-size: 8px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .side-terminal-body { max-height: 72px; min-height: 31px; overflow: auto; padding: 5px 9px; border-top: 1px solid #40594a; font-family: "IBM Plex Mono", Menlo, monospace; font-size: 8px; }
 .side-terminal-body .terminal-history { margin: 0 0 5px; }

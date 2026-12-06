@@ -573,7 +573,10 @@ export function WorkflowPane({ chat, agentId, gitState, onBack, onState, embedde
                 disabled={busy}
                 onClick={() => void act(() => api.fixWorkflow(chat.id))}
               >
-                {work.pendingEdits?.needsCommitSubject
+                {work.agents.some((agent) => agent.interrupted && agent.status === "failed") ||
+                  /^Codex (?:disconnected|input closed)\.$/.test(work.detail ?? "")
+                  ? "Resume agent"
+                  : work.pendingEdits?.needsCommitSubject
                   ? "Retry review"
                   : work.direct && revision
                   ? "Review fix plan"

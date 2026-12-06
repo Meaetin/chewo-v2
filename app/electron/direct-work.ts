@@ -7,7 +7,7 @@ import { promisify } from "node:util";
 import type { ChangedPath } from "../src/shared/contracts";
 
 const run = promisify(execFile);
-export type Edit = { name: string; content: string; destination: string };
+export type Edit = { name: string; content: string };
 export type TextFile = { path: string; content: string | null };
 
 export async function describeEdits(before: TextFile[], edits: Edit[]) {

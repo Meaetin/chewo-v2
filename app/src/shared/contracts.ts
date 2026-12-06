@@ -29,6 +29,7 @@ export type Message = {
   createdAt: string;
   replyTo?: string;
   workflow?: WorkflowChatItem;
+  command?: { approvalId: string; reason: string; automatic?: boolean; result?: CommandResult };
   question?: {
     status: "waiting" | "answered" | "closed";
     speaker?: string;
@@ -98,10 +99,18 @@ export type CheckoutSelection = {
 export type WorkflowPlanApproval =
   | { kind: "approved"; state: WorkspaceState }
   | { kind: "checkout_review_required"; checkout: CheckoutReview };
+export type CommandResult = {
+  status: "completed" | "failed" | "cancelled" | "interrupted";
+  exitCode: number | null;
+  output: string;
+  detail?: string;
+};
+
 export type ApprovalScope = {
   action:
     | "dependency_install"
     | "local_check"
+    | "project_command"
     | "remote_check"
     | "push_pr"
     | "update_pr"
@@ -130,11 +139,14 @@ export type AuditEvent = {
   detail: string;
 };
 
+export type CommandApprovalMode = "ask" | "automatic";
+
 export type WorkstationSession = {
   id: string;
   projectId: string | null;
   provider: "codex";
   mode?: "auto" | "ask";
+  commandApprovalMode?: CommandApprovalMode;
   title: string;
   branchName: string | null;
   worktreePath: string | null;
@@ -157,6 +169,7 @@ export type SpecialistThread = {
   status: "idle" | "running" | "waiting" | "failed" | "stopped";
   threadId?: string;
   questionTools?: boolean;
+  commandTools?: boolean;
   activeMessageId?: string;
   activity?: AgentActivityEvent[];
 };
@@ -205,6 +218,7 @@ export type WorkflowAgent = {
   task: string;
   taskId?: string;
   status: "running" | "waiting" | "done" | "failed" | "stopped";
+  interrupted?: boolean;
   threadId?: string;
   turnId?: string;
   transcript: string[];
@@ -247,6 +261,7 @@ export type WorkflowRecord = {
   stage: WorkflowStage;
   revisions: PlanRevision[];
   planMessageId?: string;
+  activeTaskIds?: string[];
   sourceMessageId?: string;
   sourceFiles?: string[];
   pendingEdits?: { head: string; tree: string; needsCommitSubject?: boolean };
@@ -269,6 +284,7 @@ export type ProviderConversation = {
   threadId?: string;
   turnId?: string;
   projectTools?: boolean;
+  commandTools?: boolean;
   rosterTools?: boolean;
   sharedThrough?: string;
   selection?: ProviderSelection;
@@ -342,6 +358,8 @@ export interface WorkstationBridge {
   selectSession(sessionId: string): Promise<WorkspaceState>;
   addUserMessage(sessionId: string, text: string): Promise<WorkspaceState>;
   getProviderControls(): Promise<ProviderControls>;
+  decideProjectCommand(sessionId: string, approvalId: string, approved: boolean): Promise<WorkspaceState>;
+  setCommandApprovalMode(sessionId: string, mode: CommandApprovalMode): Promise<WorkspaceState>;
   sendToProvider(sessionId: string, text: string, attachments?: ChatAttachment[], selection?: ProviderSelection): Promise<WorkspaceState>;
   sendToSpecialist(sessionId: string, role: SpecialistRole, text: string, attachments?: ChatAttachment[], selection?: ProviderSelection): Promise<WorkspaceState>;
   answerSpecialist(sessionId: string, questionId: string, text: string): Promise<void>;

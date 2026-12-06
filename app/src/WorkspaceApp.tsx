@@ -1,3 +1,4 @@
+import { ProjectCommandCard } from "./ProjectCommandCard";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, PointerEvent } from "react";
 import { Hash } from "lucide-react";
@@ -72,6 +73,9 @@ function chatStatus(chat: WorkstationSession | undefined): { label: string; tone
   if (!chat) return;
   const waiting = chat.messages.filter((message) => message.question?.status === "waiting").length;
   if (waiting) return { label: waiting === 1 ? "1 question needs you" : `${waiting} questions need you`, tone: "warning" };
+  if (chat.approvals?.some((item) => item.scope.action === "project_command" && item.status === "pending")) {
+    return { label: "Command approval needed", tone: "warning" };
+  }
   const workflow = chat.workflow;
   switch (workflow?.stage) {
     case "plan_review": return { label: "Awaiting plan approval", tone: "warning" };
@@ -875,6 +879,22 @@ export function WorkspaceApp(
             </div>
             )}
             <div className="pane-header-actions">
+              {pane.kind === "chat" && chat?.projectId && (
+                <select
+                  aria-label="Shell command approvals"
+                  title="Applies to new shell commands in this chat. Automatic commands run with your terminal permissions."
+                  className="shell-approval-select composer-context-select"
+                  value={chat.commandApprovalMode ?? "ask"}
+                  onChange={(event) => {
+                    const mode = event.target.value === "automatic" ? "automatic" : "ask";
+                    void window.workstation.setCommandApprovalMode(chat.id, mode)
+                      .then(setState).catch((error) => notify(errorText(error)));
+                  }}
+                >
+                  <option value="ask">Ask before shell commands</option>
+                  <option value="automatic">Run shell automatically</option>
+                </select>
+              )}
               {pane.kind === "chat" && headingStatus && (
                 chat && workflowRunning ? (
                   <details className="paper-run-controls">
@@ -967,6 +987,7 @@ export function WorkspaceApp(
                   <Conversation className="live-conversation paper-chat-scroll">
                     <ConversationContent className="paper-chat-lane paper-chat-transcript">
                       {chat.messages.map((item) => {
+                        if (item.command) return <ProjectCommandCard key={item.id} chat={chat} message={item} onState={setState} />;
                         if (item.workflow) {
                           const card = (
                             <WorkflowTranscriptItem

@@ -655,7 +655,7 @@ for (const gitState of ["none", "unborn"] as const) {
         status: async () => ({ ready: true, detail: "Fixture provider" }),
         async run(input) {
           await input.started("fixture-thread", "fixture-turn");
-          if (input.tools) {
+          if (!input.outputSchema && input.tools) {
             assert.match(input.instructions!, /Git initialization and commits are optional/);
             await input.tools.find((tool) => tool.name === "propose_project_change")!.invoke({
               intent: input.prompt,
@@ -735,7 +735,7 @@ test("project chats start at the latest commit and keep one checkout through pla
     status: async () => ({ ready: true, detail: "Fixture provider" }),
     async run(input) {
       await input.started("fixture-thread", "fixture-turn");
-      if (input.tools) {
+      if (!input.outputSchema && input.tools) {
         const read = input.tools.find((tool) => tool.name === "read_project_file")!;
         assert.equal(await read.invoke({ path: "button.mjs" }), buttonSource);
         await assert.rejects(read.invoke({ path: "../outside.txt" }));
@@ -1179,6 +1179,76 @@ test("workflow recovery preserves assigned worktrees and closes interrupted ques
   }
 });
 
+test("a disconnected workflow resumes its saved agent and task without rerunning the command", async () => {
+  const { CodexConnectionError } = await import("../electron/codex");
+  const { ProjectCommandService } = await import("../electron/project-commands");
+  const { WorktreeService } = await import("../electron/worktrees");
+  const { WorkflowService } = await import("../electron/workflows");
+  const { fixtureRequest, finishedSource, createWorkflowFixture } = await import("./workflow-fixture");
+  let command = "";
+  let writerCalls = 0;
+  const provider: import("../electron/codex").ConversationProvider = {
+    status: async () => ({ ready: true, detail: "Fixture" }),
+    async run(input) {
+      let result: unknown = { note: "Update the label", criteria: ["Save shows Saved"] };
+      if (input.instructions?.startsWith("# Web")) {
+        writerCalls++;
+        assert.equal(input.threadId, writerCalls === 1 ? undefined : "writer-thread");
+        await input.started("writer-thread", `turn-${writerCalls}`);
+        const tool = input.tools?.find(({ name }) => name === "run_project_command");
+        assert.ok(tool);
+        if (writerCalls === 2) assert.match(input.prompt, /saved shell result/);
+        const receipt = JSON.parse(await tool.invoke({ command, reason: "Gather the saved result." }));
+        assert.equal(receipt.output, "saved shell result");
+        if (writerCalls === 1) throw new CodexConnectionError("Codex disconnected.");
+        result = { summary: "Saved label", files: [{ path: "button.mjs", content: finishedSource }] };
+      } else if (input.instructions?.startsWith("# Code reviewer")) {
+        result = { summary: "Review passed", blocking: [], commitSubject: "fix: show the Saved label" };
+      }
+      input.onEvent({ kind: "message", text: JSON.stringify(result) });
+      return "completed";
+    },
+  };
+  const fixture = await createWorkflowFixture(provider);
+  const { store, filename, worktrees, roles, sessionId, root, worktree } = fixture;
+  const commands = new ProjectCommandService(store, () => {});
+  const service = new WorkflowService(store, worktrees, provider, roles, () => {}, undefined, commands);
+  const receipt = path.join(root, "command-receipt");
+  command = `printf run >> ${JSON.stringify(receipt)} && printf "saved shell result"`;
+  let resumed: InstanceType<typeof WorkflowService> | undefined;
+  try {
+    await commands.setMode(sessionId, "automatic");
+    await service.start(sessionId, fixtureRequest);
+    await service.wait(sessionId);
+    await service.approve(sessionId);
+    await service.wait(sessionId);
+    const blocked = store.snapshot().sessions[0]!;
+    assert.equal(blocked.workflow?.stage, "blocked", blocked.workflow?.detail ?? "");
+    const writer = blocked.workflow?.agents.find((agent) => agent.role === "web");
+    assert.ok(writer?.interrupted);
+    assert.equal(blocked.tasks.length, 1);
+    assert.equal(await readFile(receipt, "utf8"), "run");
+
+    const restored = new StateStore(filename);
+    await restored.load();
+    resumed = new WorkflowService(restored, new WorktreeService(restored, path.join(root, "worktrees")),
+      provider, roles, () => {}, undefined, new ProjectCommandService(restored, () => {}));
+    await resumed.fix(sessionId);
+    await resumed.wait(sessionId);
+    const chat = restored.snapshot().sessions[0]!;
+    assert.equal(chat.workflow?.stage, "verification", chat.workflow?.detail ?? "");
+    assert.deepEqual(chat.tasks.map(({ id }) => id), blocked.tasks.map(({ id }) => id));
+    assert.deepEqual(chat.workflow?.agents.filter((agent) => agent.role === "web").map(({ id }) => id), [writer.id]);
+    assert.equal(chat.workflow?.agents.find((agent) => agent.id === writer.id)?.status, "done");
+    assert.equal(await readFile(receipt, "utf8"), "run");
+    assert.equal(await readFile(path.join(worktree, "button.mjs"), "utf8"), finishedSource);
+  } finally {
+    await resumed?.shutdown();
+    await service.shutdown();
+    await fixture.cleanup();
+  }
+});
+
 test("retrying an interrupted writer after reopening restores its plan, source, and original image", async () => {
   const { ConversationService } = await import("../electron/conversations");
   const { WorkflowService } = await import("../electron/workflows");
@@ -1195,7 +1265,7 @@ test("retrying an interrupted writer after reopening restores its plan, source, 
   const provider: import("../electron/codex").ConversationProvider = {
     status: async () => ({ ready: true, detail: "Fixture" }),
     async run(input) {
-      if (input.tools) {
+      if (!input.outputSchema && input.tools) {
         await input.tools.find((tool) => tool.name === "propose_project_change")!.invoke({
           intent: "Update the Save button.", note, criteria, files: ["button.mjs"],
         });

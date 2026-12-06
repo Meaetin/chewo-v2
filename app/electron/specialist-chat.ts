@@ -6,6 +6,7 @@ import { attachmentContext, attachmentImages, validateAttachments } from "./chat
 import { rejectCredential, safeText, validateProviderSelection, type ConversationProvider } from "./codex";
 import type { ProviderSelection } from "../src/shared/provider-controls";
 import { projectChatTools, sharedChatReplyStyle } from "./project-chat";
+import { projectCommandInstructions, type ProjectCommandService } from "./project-commands";
 import type { StateStore } from "./storage";
 import { activeChat, type WorktreeService } from "./worktrees";
 
@@ -42,6 +43,7 @@ export class SpecialistChatService {
     private readonly roles: Partial<Record<SpecialistRole, string>>,
     private readonly notify: (event: ConversationUpdate) => void,
     private readonly worktrees?: WorktreeService,
+    private readonly commands?: ProjectCommandService,
   ) {}
 
   async send(sessionId: string, role: SpecialistRole, text: string, files?: unknown, selection?: ProviderSelection) {
@@ -256,7 +258,10 @@ export class SpecialistChatService {
       const root = project ? checkout?.path ?? project.path : undefined;
       const attachments = validateAttachments(message.attachments);
       const files = attachmentContext(attachments);
-      const reconnect = Boolean(agent.threadId && !agent.questionTools);
+      const commandTool = root && this.commands?.tool(sessionId, root, signal, agent.id);
+      const tools = root ? projectChatTools({ root, signal }) : [];
+      if (commandTool) tools.push(commandTool);
+      const reconnect = Boolean(agent.threadId && (!agent.questionTools || (commandTool && !agent.commandTools)));
       const history = reconnect ? chat.messages.filter((item) => item.id !== message.id && (
         item.agentId === agent.id || (item.recipientId === agent.id &&
           (!item.delivery || item.delivery.status === "delivered"))
@@ -269,13 +274,14 @@ export class SpecialistChatService {
         prompt: context.length ? [...context, `Current message:\n${message.text}`].join("\n\n") : message.text,
         instructions: [
           this.roles[agent.role],
-          "Reply concisely as a specialist in the shared chat. This conversation is read-only.",
+          "Reply concisely as a specialist in the shared chat.",
           sharedChatReplyStyle,
-          "Inspect project files only through the supplied tools. Describe suggested edits and checks without performing or claiming them.",
+          "Inspect project files through the supplied tools. Propose code edits through the Orchestrator's workflow.",
+          commandTool ? projectCommandInstructions : "",
           "Use ask_workstation if you need a specific answer before continuing.",
           message.role === "assistant" ? "The Orchestrator sent this request." : "The user sent this request.",
         ].join("\n"),
-        tools: root ? projectChatTools({ root, signal }).map((tool) => ({
+        tools: tools.length ? tools.map((tool) => ({
           ...tool,
           invoke: async (args) => {
             const title = safeText(
@@ -304,6 +310,7 @@ export class SpecialistChatService {
         started: (threadId) => update((session, specialist, post) => {
           specialist.threadId = threadId;
           specialist.questionTools = true;
+          specialist.commandTools = Boolean(commandTool);
           post.delivery = { status: "delivered" };
           audit(session, "specialist_message_delivered", post.id);
         }),

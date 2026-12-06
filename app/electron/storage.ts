@@ -1,7 +1,7 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { randomUUID } from "node:crypto";
-import type { WorkspaceState } from "../src/shared/contracts";
+import type { Message, WorkspaceState, WorkstationSession } from "../src/shared/contracts";
 
 export function emptyState(): WorkspaceState {
   return {
@@ -31,6 +31,12 @@ function assertState(value: unknown): asserts value is WorkspaceState {
   }
 }
 
+function interruptedProjectCommand(chat: WorkstationSession, message: Message) {
+  if (!message.command || message.command.result) return;
+  return chat.approvals?.find((item) =>
+    item.id === message.command?.approvalId && item.status !== "denied");
+}
+
 export class StateStore {
   private state = emptyState();
   private queue: Promise<unknown> = Promise.resolve();
@@ -53,7 +59,7 @@ export class StateStore {
       this.state.sessions.some((chat) =>
         chat.setup?.state === "creating" ||
         chat.workflow?.publication?.status === "publishing" ||
-        chat.messages.some((message) => message.question?.status === "waiting") ||
+        chat.messages.some((message) => message.question?.status === "waiting" || interruptedProjectCommand(chat, message)) ||
         chat.specialists?.some((agent) => agent.status === "running" || agent.status === "waiting") ||
         chat.messages.some((message) => message.delivery?.status === "queued" || message.delivery?.status === "starting") ||
         (chat.workflow && "question" in chat.workflow) ||
@@ -89,6 +95,16 @@ export class StateStore {
           }
           if (work && "question" in work) delete work.question;
           for (const message of chat.messages) {
+            const command = interruptedProjectCommand(chat, message);
+            if (command) {
+              message.command!.result = {
+                status: "interrupted", output: "", exitCode: null,
+                detail: command.status === "used"
+                  ? "Chewo closed before the result was recorded. Check whether the command finished."
+                  : "Chewo closed before the command ran.",
+              };
+              if (command.status !== "used") command.status = "denied";
+            }
             if (message.question?.status === "waiting") message.question.status = "closed";
             if (message.delivery && (interrupted.has(message.id) ||
               message.delivery.status === "queued" || message.delivery.status === "starting")) {
@@ -108,6 +124,7 @@ export class StateStore {
             for (const agent of work.agents) {
               if (agent.status === "running" || agent.status === "waiting") {
                 agent.status = "failed";
+                if (agent.threadId) agent.interrupted = true;
               }
             }
             for (const task of chat.tasks) {

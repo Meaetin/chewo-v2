@@ -25,8 +25,6 @@ const ignored = new Set([
 const maxEntries = 1200;
 const maxDepth = 6;
 const maxFileBytes = 512 * 1024;
-export const maxAgentFileBytes = 64 * 1024;
-export const maxAgentContextBytes = 192 * 1024;
 
 function privateName(name: string): boolean {
   return name === ".env" || name.startsWith(".env.") || name === ".npmrc" ||

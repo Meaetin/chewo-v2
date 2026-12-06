@@ -120,6 +120,7 @@ The workstation runtime must enforce the same policy for the orchestrator and ev
 | Action | Approved policy |
 | --- | --- |
 | Planning and local edits | The user approves the plan and editable scope. With a Git base commit, edits run inside a disposable worktree. In a project with no commits, the plan names the original folder and one writer applies changes there after approval. Material expansion of scope requires approval of a revised plan. |
+| Agent shell commands | Show the exact command and working directory. Run it with the user’s permissions after individual approval or when the user has enabled automatic commands for that chat. Record the outcome in the session. |
 | Local checks | Vetted builds, tests, and formatters may run automatically only when runtime restrictions confine writes to the worktree or disposable storage and deny credential access and external writes. |
 | Dependencies | Ask approval for the exact packages, lockfile, lifecycle scripts, and install command. A change to those details needs new approval. |
 | Remote or credentialed checks | Ask approval for a scoped batch naming the remote target and credential scope. |

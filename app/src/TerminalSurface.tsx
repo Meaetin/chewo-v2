@@ -12,14 +12,12 @@ export function TerminalSurface({ record, compact, theme, onError }: {
   const host = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal | null>(null);
   const previous = useRef("");
-  const ended = useRef(false);
 
   useEffect(() => {
     const element = host.current;
     if (!element) return;
     const instance = new Terminal({
-      cursorBlink: record.endedAt === null,
-      disableStdin: record.endedAt !== null,
+      cursorBlink: true,
       fontFamily: '"IBM Plex Mono", Menlo, Consolas, monospace',
       fontSize: compact ? 10 : 12,
       scrollback: 5000,
@@ -36,33 +34,33 @@ export function TerminalSurface({ record, compact, theme, onError }: {
     instance.write(record.history);
     previous.current = record.history;
     terminal.current = instance;
+    let disposed = false;
     const input = instance.onData((data) => {
-      void window.workstation.writeTerminal(record.id, data).catch((error) =>
-        onError(String(error))
-      );
+      void window.workstation.writeTerminal(record.id, data).catch((error) => {
+        if (!disposed) onError(String(error));
+      });
     });
     const resize = () => {
-      if (!element.clientWidth || !element.clientHeight) return;
+      if (disposed || !element.clientWidth || !element.clientHeight) return;
       fit.fit();
-      if (record.endedAt === null) {
-        void window.workstation.resizeTerminal(
-          record.id,
-          instance.cols,
-          instance.rows,
-        ).catch(() => undefined);
-      }
+      void window.workstation.resizeTerminal(
+        record.id,
+        instance.cols,
+        instance.rows,
+      ).catch(() => undefined);
     };
     const observer = new ResizeObserver(resize);
     observer.observe(element);
-    requestAnimationFrame(resize);
-    if (!compact && record.endedAt === null) instance.focus();
+    const frame = requestAnimationFrame(resize);
+    if (!compact) instance.focus();
     return () => {
+      disposed = true;
+      cancelAnimationFrame(frame);
       input.dispose();
       observer.disconnect();
       instance.dispose();
       terminal.current = null;
       previous.current = "";
-      ended.current = false;
     };
   }, [record.id, compact]);
 
@@ -76,17 +74,7 @@ export function TerminalSurface({ record, compact, theme, onError }: {
       instance.write(record.history);
     }
     previous.current = record.history;
-    if (record.endedAt && !ended.current) {
-      ended.current = true;
-      instance.options.disableStdin = true;
-      instance.options.cursorBlink = false;
-      instance.write(
-        `\r\n[Terminal ended: ${
-          record.endReason?.replaceAll("_", " ") ?? "closed"
-        }]\r\n`,
-      );
-    }
-  }, [record.history, record.endedAt, record.endReason]);
+  }, [record.history]);
 
   useEffect(() => {
     if (!terminal.current) return;

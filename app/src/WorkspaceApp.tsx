@@ -29,6 +29,8 @@ import type {
 } from "./shared/contracts";
 
 type Theme = "light" | "dark";
+type TerminalScope = { projectId: string; sessionId: string | null; listVersion: number };
+type TerminalViewRecord = TerminalRecord & { outputVersion?: number };
 type AgentPane = { kind: "specialist"; agentId: string } | { kind: "workflow"; agentId?: string };
 type Pane =
   | { kind: "chat" }
@@ -104,8 +106,14 @@ export function WorkspaceApp(
   const [tree, setTree] = useState<ProjectTree | null>(null);
   const [file, setFile] = useState<ProjectFile | null>(null);
   const [fileError, setFileError] = useState("");
-  const [terminals, setTerminals] = useState<TerminalRecord[]>([]);
+  const [terminalView, setTerminalView] = useState<{
+    scope: TerminalScope;
+    records: TerminalViewRecord[];
+  } | null>(null);
   const [activeTerminal, setActiveTerminal] = useState<string | null>(null);
+  const terminalScope = useRef<TerminalScope | null>(null);
+  const terminalOutputVersion = useRef(0);
+  const endedTerminals = useRef(new Set<string>());
   const [notice, setNotice] = useState("");
   const [sending, setSending] = useState(false);
   const [reply, setReply] = useState<{ sessionId: string; questionId: string } | null>(null);
@@ -139,8 +147,15 @@ export function WorkspaceApp(
   }, [project?.path, chat?.worktreePath, chat?.checkout?.path]);
   const projectId = project?.id ?? null;
   const sessionId = chat?.id ?? null;
-  const pane: Pane = requestedPane.kind === "combined-diff" && requestedPane.sessionId !== sessionId
-    ? { kind: "chat" } : requestedPane;
+  const terminals = terminalView && terminalView.scope.projectId === projectId &&
+      terminalView.scope.sessionId === sessionId ? terminalView.records : [];
+  const mainTerminals = terminals.filter((item) => item.placement === "main");
+  const sideTerminals = terminals.filter((item) => item.placement === "sidebar");
+  const activeRecord = mainTerminals.find((item) => item.id === activeTerminal) ?? mainTerminals[0];
+  const pane: Pane = (
+    (requestedPane.kind === "combined-diff" && requestedPane.sessionId !== sessionId) ||
+    (requestedPane.kind === "terminal" && !activeRecord)
+  ) ? { kind: "chat" } : requestedPane;
   const conversation = chat?.conversation;
   const selection = modelDraft?.sessionId === sessionId ? modelDraft.selection : conversation?.selection;
   const workflow = chat?.workflow;
@@ -182,13 +197,6 @@ export function WorkspaceApp(
       item.projectId === projectId &&
       item.title.toLowerCase().includes(search.toLowerCase())
     ).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)) ?? [];
-  const mainTerminals = terminals.filter((item) => item.placement === "main");
-  const sideTerminals = terminals.filter((item) =>
-    item.placement === "sidebar"
-  );
-  const activeRecord =
-    mainTerminals.find((item) => item.id === activeTerminal) ??
-      mainTerminals[0];
   const emptyChat = !chat || (!chat.messages.length && !workflow);
   const chatMode = chat?.mode ?? "auto";
   const commands = composerCommandOptions({
@@ -361,40 +369,80 @@ export function WorkspaceApp(
     };
   }, [projectId, chat?.worktreePath, pane.kind === "file" ? pane.path : null]);
 
-  useEffect(() => {
-    if (!projectId) {
-      setTerminals([]);
-      return;
+  function removeTerminal(id: string) {
+    endedTerminals.current.add(id);
+    setTerminalView((current) => current && {
+      ...current,
+      records: current.records.filter((item) => item.id !== id),
+    });
+  }
+
+  async function refreshTerminals(scope: TerminalScope): Promise<void> {
+    const version = ++scope.listVersion;
+    const outputAtRequest = terminalOutputVersion.current;
+    const isCurrent = () => terminalScope.current === scope && scope.listVersion === version;
+    try {
+      const records = await window.workstation.listTerminals(scope.projectId, scope.sessionId);
+      if (!isCurrent()) return;
+      setTerminalView((current) => {
+        if (!isCurrent()) return current;
+        const previous = current?.scope === scope
+          ? new Map(current.records.map((item) => [item.id, item]))
+          : undefined;
+        return {
+          scope,
+          records: records.flatMap((item) => {
+            if (item.endedAt !== null || endedTerminals.current.has(item.id)) return [];
+            const local = previous?.get(item.id);
+            // The list decides membership and placement, but its output may predate the stream.
+            if (local?.outputVersion !== undefined && local.outputVersion > outputAtRequest) {
+              return [{ ...item, history: local.history, outputVersion: local.outputVersion }];
+            }
+            return [item];
+          }),
+        };
+      });
+    } catch (error) {
+      if (isCurrent()) throw error;
     }
-    let cancelled = false;
-    void window.workstation.listTerminals(projectId, sessionId).then(
-      (records) => {
-        if (!cancelled) setTerminals(records);
-      },
-    ).catch((error) => notify(errorText(error)));
-    return () => {
-      cancelled = true;
-    };
-  }, [projectId, sessionId]);
+  }
+
+  function showTerminalAction(scope: TerminalScope, record: TerminalRecord) {
+    const isLiveHere = () => terminalScope.current === scope &&
+      record.endedAt === null && !endedTerminals.current.has(record.id);
+    if (!isLiveHere()) return;
+    // The confirmed action controls navigation independently of list reply order.
+    setTerminalView((current) => {
+      if (!isLiveHere()) return current;
+      const records = current?.scope === scope ? current.records : [];
+      return {
+        scope,
+        records: records.some((item) => item.id === record.id)
+          ? records.map((item) => item.id === record.id ? { ...item, placement: record.placement } : item)
+          : [...records, record],
+      };
+    });
+    if (record.placement === "main") {
+      setActiveTerminal(record.id);
+      setPane({ kind: "terminal" });
+    } else {
+      setRightOpen(true);
+    }
+  }
+
   useEffect(() => {
     const offData = window.workstation.onTerminalData(({ id, data }) => {
-      setTerminals((current) =>
-        current.map((item) =>
+      const outputVersion = ++terminalOutputVersion.current;
+      setTerminalView((current) => current && {
+        ...current,
+        records: current.records.map((item) =>
           item.id === id
-            ? { ...item, history: (item.history + data).slice(-(256 * 1024)) }
+            ? { ...item, history: (item.history + data).slice(-(256 * 1024)), outputVersion }
             : item
-        )
-      );
+        ),
+      });
     });
-    const offExit = window.workstation.onTerminalExit(
-      ({ id, endedAt, endReason, exitCode }) => {
-        setTerminals((current) =>
-          current.map((item) =>
-            item.id === id ? { ...item, endedAt, endReason, exitCode } : item
-          )
-        );
-      },
-    );
+    const offExit = window.workstation.onTerminalExit(({ id }) => removeTerminal(id));
     const offError = window.workstation.onTerminalError(({ message }) =>
       notify(message)
     );
@@ -404,6 +452,19 @@ export function WorkspaceApp(
       offError();
     };
   }, []);
+  useEffect(() => {
+    setTerminalView(null);
+    if (!projectId) return;
+    const scope: TerminalScope = { projectId, sessionId, listVersion: 0 };
+    terminalScope.current = scope;
+    void refreshTerminals(scope).catch((error) => notify(errorText(error)));
+    return () => {
+      terminalScope.current = null;
+    };
+  }, [projectId, sessionId]);
+  useEffect(() => {
+    if (requestedPane.kind === "terminal" && !activeRecord) setPane({ kind: "chat" });
+  }, [requestedPane.kind, activeRecord?.id]);
 
   async function chooseProject() {
     try {
@@ -536,60 +597,37 @@ export function WorkspaceApp(
     }
   }
   async function addTerminal() {
-    if (!projectId) {
+    const scope = terminalScope.current;
+    if (!scope || scope.projectId !== projectId || scope.sessionId !== sessionId) {
       notify("Choose a Git project first.");
       return;
     }
     const placement = pane.kind === "terminal" ? "main" : "sidebar";
     try {
-      const record = await window.workstation.createTerminal(
-        projectId,
-        sessionId,
-        placement,
-      );
-      setTerminals(
-        await window.workstation.listTerminals(projectId, sessionId),
-      );
-      setActiveTerminal(record.id);
-      if (placement === "main") setPane({ kind: "terminal" });
-      else setRightOpen(true);
+      const record = await window.workstation.createTerminal(scope.projectId, scope.sessionId, placement);
+      if (terminalScope.current !== scope) return;
+      showTerminalAction(scope, record);
+      await refreshTerminals(scope);
     } catch (error) {
-      notify(errorText(error));
+      if (terminalScope.current === scope) notify(errorText(error));
     }
   }
-  async function moveTerminal(
-    id: string,
-    placement: TerminalRecord["placement"],
-  ) {
+  async function moveTerminal(id: string, placement: TerminalRecord["placement"]) {
+    const scope = terminalScope.current;
+    if (!scope || scope.projectId !== projectId || scope.sessionId !== sessionId) return;
     try {
-      const moved = await window.workstation.moveTerminal(id, placement);
-      setTerminals((current) =>
-        current.map((item) => item.id === id ? moved : item)
-      );
-      if (placement === "main") {
-        setActiveTerminal(id);
-        setPane({ kind: "terminal" });
-      } else {
-        setRightOpen(true);
-        setActiveTerminal(
-          mainTerminals.find((item) => item.id !== id)?.id ?? null,
-        );
-        if (pane.kind === "terminal" && mainTerminals.length <= 1) {
-          setPane({ kind: "chat" });
-        }
-      }
+      const record = await window.workstation.moveTerminal(id, placement);
+      if (terminalScope.current !== scope) return;
+      showTerminalAction(scope, record);
+      await refreshTerminals(scope);
     } catch (error) {
-      notify(errorText(error));
+      if (terminalScope.current === scope) notify(errorText(error));
     }
   }
   async function closeTerminal(id: string) {
     try {
       await window.workstation.closeTerminal(id);
-      if (projectId) {
-        setTerminals(
-          await window.workstation.listTerminals(projectId, sessionId),
-        );
-      }
+      removeTerminal(id);
     } catch (error) {
       notify(errorText(error));
     }
@@ -861,17 +899,7 @@ export function WorkspaceApp(
                     setPane({ kind: "terminal" });
                   }}
                 >
-                  {mainTerminals.filter((item) => !item.endedAt).length
-                    ? `${
-                      mainTerminals.filter((item) => !item.endedAt).length
-                    } ${
-                      mainTerminals.filter((item) => !item.endedAt).length === 1
-                        ? "terminal"
-                        : "terminals"
-                    } running`
-                    : `${mainTerminals.length} terminal ${
-                      mainTerminals.length === 1 ? "history" : "histories"
-                    }`}
+                  {mainTerminals.length} {mainTerminals.length === 1 ? "terminal" : "terminals"} running
                 </button>
               )}
             </div>
@@ -1214,7 +1242,7 @@ export function WorkspaceApp(
             </section>
           )}
 
-          {pane.kind === "terminal" && (
+          {pane.kind === "terminal" && activeRecord && (
             <section className="terminal-view pane-view">
               <div className="main-terminal-bar">
                 <button
@@ -1237,46 +1265,34 @@ export function WorkspaceApp(
                       onClick={() => setActiveTerminal(item.id)}
                     >
                       {item.title}
-                      {item.endedAt ? " · ended" : ""}
                     </button>
                   ))}
                 </div>
-                {activeRecord && (
-                  <button
-                    className="terminal-move-button"
-                    onClick={() =>
-                      void moveTerminal(activeRecord.id, "sidebar")}
-                  >
-                    Send to sidebar
-                  </button>
-                )}
+                <button
+                  className="terminal-move-button"
+                  onClick={() => void moveTerminal(activeRecord.id, "sidebar")}
+                >
+                  Send to sidebar
+                </button>
               </div>
-              {activeRecord
-                ? (
-                  <div className="live-terminal-main">
-                    <div className="live-terminal-location">
-                      User terminal · {activeRecord.cwd}
-                    </div>
-                    <TerminalSurface
-                      key={activeRecord.id}
-                      record={activeRecord}
-                      theme={theme}
-                      onError={notify}
-                    />
-                    <button
-                      className="live-terminal-close"
-                      onClick={() => void closeTerminal(activeRecord.id)}
-                      disabled={!!activeRecord.endedAt}
-                    >
-                      End terminal
-                    </button>
-                  </div>
-                )
-                : (
-                  <div className="file-empty-state">
-                    No terminal in the main pane.
-                  </div>
-                )}
+              <div className="live-terminal-main">
+                <div className="live-terminal-location">
+                  User terminal · {activeRecord.cwd}
+                </div>
+                <TerminalSurface
+                  key={activeRecord.id}
+                  record={activeRecord}
+                  theme={theme}
+                  onError={notify}
+                />
+                <button
+                  type="button"
+                  className="live-terminal-close"
+                  onClick={() => void closeTerminal(activeRecord.id)}
+                >
+                  End terminal
+                </button>
+              </div>
             </section>
           )}
 
@@ -1377,17 +1393,24 @@ export function WorkspaceApp(
                 {sideTerminals.map((item) => (
                   <div className="side-terminal-card" key={item.id}>
                     <div className="side-terminal-heading">
-                      <strong>
-                        {item.title}
-                        {item.endedAt ? " · ended" : ""}
-                      </strong>
-                      <button
-                        className="side-terminal-move"
-                        onClick={() =>
-                          void moveTerminal(item.id, "main")}
-                      >
-                        Send to main pane
-                      </button>
+                      <strong className="side-terminal-title">{item.title}</strong>
+                      <div className="side-terminal-actions">
+                        <button
+                          type="button"
+                          className="side-terminal-move"
+                          onClick={() => void moveTerminal(item.id, "main")}
+                        >
+                          Send to main pane
+                        </button>
+                        <button
+                          type="button"
+                          className="side-terminal-end"
+                          aria-label={`End terminal, ${item.title}`}
+                          onClick={() => void closeTerminal(item.id)}
+                        >
+                          End terminal
+                        </button>
+                      </div>
                     </div>
                     <div className="side-terminal-location">{item.cwd}</div>
                     <TerminalSurface

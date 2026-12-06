@@ -21,7 +21,13 @@ import { SpecialistChatService } from "./specialist-chat";
 import { listProjectFiles, readProjectFile } from "./project-files";
 import { StateStore } from "./storage";
 import { TerminalManager } from "./terminals";
-import { runTerminalSmoke } from "./terminal-smoke";
+import {
+  createTerminalListGate,
+  runTerminalAppSmoke,
+  runTerminalRendererSmoke,
+  runTerminalRestartSmoke,
+  runTerminalSmoke,
+} from "./terminal-smoke";
 import { WorkspaceService } from "./workspace";
 import { WorktreeService } from "./worktrees";
 import { WorkflowService } from "./workflows";
@@ -45,8 +51,15 @@ let conversations: ConversationService;
 let specialists: SpecialistChatService;
 let workflows: WorkflowService;
 let closing = false;
+let shutdownComplete = false;
+let smokeExitCode = 0;
 const smoke = process.argv.includes("--smoke");
 const terminalSmoke = process.argv.includes("--smoke-terminal");
+const terminalSmokeProfileArg = "--terminal-smoke-profile=";
+const terminalSmokeProfile = terminalSmoke
+  ? process.argv.find((arg) => arg.startsWith(terminalSmokeProfileArg))?.slice(terminalSmokeProfileArg.length)
+  : undefined;
+const terminalSmokeRestart = !!terminalSmokeProfile && process.argv.includes("--terminal-smoke-restart");
 const dev = !app.isPackaged && process.argv.includes("--workstation-dev");
 if (dev) {
   let quitRequested = false;
@@ -58,7 +71,9 @@ if (dev) {
   process.on("SIGINT", quit);
   process.on("SIGTERM", quit);
 }
-if (smoke) {
+if (terminalSmokeProfile) {
+  app.setPath("userData", terminalSmokeProfile);
+} else if (smoke || terminalSmoke) {
   const directory = mkdtempSync(
     path.join(tmpdir(), "workstation-renderer-smoke-"),
   );
@@ -77,9 +92,10 @@ app.on("second-instance", () => {
 });
 
 function createWindow() {
+  const narrow = terminalSmoke || process.argv.includes("--narrow");
   const window = new BrowserWindow({
-    width: process.argv.includes("--narrow") ? 860 : 1440,
-    height: process.argv.includes("--narrow") ? 620 : 900,
+    width: narrow ? 860 : 1440,
+    height: narrow ? 620 : 900,
     minWidth: 860,
     minHeight: 620,
     backgroundColor: nativeTheme.shouldUseDarkColors ? "#090c10" : "#ffffff",
@@ -98,7 +114,7 @@ function createWindow() {
   window.webContents.on("will-frame-navigate", (event) => event.preventDefault());
   window.webContents.on("will-attach-webview", (event) => event.preventDefault());
   window.webContents.on("did-fail-load", (_event, code, description) => {
-    if (smoke) {
+    if (smoke || terminalSmoke) {
       process.stderr.write(`Renderer load failed (${code}): ${description}\n`);
       app.exit(1);
     }
@@ -109,16 +125,24 @@ function createWindow() {
 
 app.whenReady().then(async () => {
   if (!canLaunch) return;
-  if (terminalSmoke) {
-    await runTerminalSmoke();
-    app.exit(0);
+  if (terminalSmoke && !terminalSmokeProfile) {
+    await runTerminalAppSmoke(app.getAppPath());
+    app.quit();
     return;
   }
+  const exerciseTerminals = terminalSmoke && !terminalSmokeRestart;
+  const terminalListGate = exerciseTerminals ? createTerminalListGate() : undefined;
+  if (exerciseTerminals) await runTerminalSmoke();
   const store = new StateStore(
     path.join(app.getPath("userData"), "workspace-state.json"),
   );
   await store.load();
   const workspace = new WorkspaceService(store);
+  if (exerciseTerminals) {
+    const fixture = path.join(app.getPath("userData"), "terminal-fixture");
+    await mkdir(fixture);
+    await workspace.addProjectFromPath(fixture);
+  }
   await workspace.refreshProjectGit(store.snapshot().activeProjectId).catch(() => {});
   const providerRoot = path.join(app.getPath("userData"), "provider");
   await mkdir(providerRoot, { recursive: true, mode: 0o700 });
@@ -160,19 +184,20 @@ app.whenReady().then(async () => {
     return !!record && record.projectId === state.activeProjectId &&
       (record.sessionId === null || record.sessionId === state.activeSessionId);
   }
+  const terminalContents = () => {
+    const contents = mainWindow && !mainWindow.isDestroyed() ? mainWindow.webContents : undefined;
+    return contents?.isDestroyed() ? undefined : contents;
+  };
   terminalManager = new TerminalManager(
     store,
     (data) => {
       if (terminalIsVisible(data.id)) {
-        mainWindow?.webContents.send("terminal:data", data);
+        terminalContents()?.send("terminal:data", data);
       }
     },
-    (data) => {
-      if (terminalIsVisible(data.id)) {
-        mainWindow?.webContents.send("terminal:exit", data);
-      }
-    },
-    (data) => mainWindow?.webContents.send("terminal:error", data),
+    // The renderer can still have an in-flight list from an inactive scope.
+    (data) => terminalContents()?.send("terminal:exit", data),
+    (data) => terminalContents()?.send("terminal:error", data),
   );
   function isMainRenderer(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent) {
     return event.sender === mainWindow?.webContents &&
@@ -446,7 +471,8 @@ app.whenReady().then(async () => {
       if (store.snapshot().activeSessionId !== sessionId) {
         throw new Error("Chat is not active.");
       }
-      return terminalManager.list(projectId, sessionId);
+      const records = terminalManager.list(projectId, sessionId);
+      return terminalListGate?.reply(records) ?? records;
     },
   );
   ipcMain.handle("terminal:write", (event, id: string, data: string) => {
@@ -471,9 +497,10 @@ app.whenReady().then(async () => {
     fromWindow(event);
     return terminalManager.close(id);
   });
-  if (smoke) {
+  let rendererTimeout: ReturnType<typeof setTimeout> | undefined;
+  if (smoke || terminalSmoke) {
     process.stdout.write("Electron ready.\n");
-    setTimeout(() => {
+    rendererTimeout = setTimeout(() => {
       process.stderr.write("Renderer did not mount within 10 seconds.\n");
       app.exit(1);
     }, 10_000).unref();
@@ -500,9 +527,19 @@ app.whenReady().then(async () => {
     });
   });
   ipcMain.on("renderer:ready", (event) => {
-    if (!isMainRenderer(event)) return;
-    if (smoke) {
-      process.stdout.write("Renderer mounted.\n");
+    if (!isMainRenderer(event) || !rendererTimeout) return;
+    clearTimeout(rendererTimeout);
+    rendererTimeout = undefined;
+    process.stdout.write("Renderer mounted.\n");
+    if (terminalSmoke) {
+      const verification = terminalListGate
+        ? runTerminalRendererSmoke(mainWindow!, terminalListGate)
+        : runTerminalRestartSmoke(mainWindow!);
+      void verification.catch((error) => {
+        smokeExitCode = 1;
+        process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`);
+      }).finally(() => app.quit());
+    } else if (smoke) {
       app.quit();
     }
   });
@@ -515,24 +552,41 @@ app.whenReady().then(async () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
 }).catch((error) => {
-  dialog.showErrorBox("Agent Workstation could not start", String(error));
+  if (smoke || terminalSmoke) {
+    process.stderr.write(`${error instanceof Error ? error.stack : String(error)}\n`);
+  } else {
+    dialog.showErrorBox("Agent Workstation could not start", String(error));
+  }
   app.exit(1);
 });
 
 app.on("before-quit", (event) => {
-  if (closing || !terminalManager) return;
+  if (shutdownComplete || !terminalManager) return;
   event.preventDefault();
+  if (closing) return;
   closing = true;
-  void Promise.all([
+  void Promise.allSettled([
     terminalManager.shutdown(),
     conversations.shutdown(),
     specialists.shutdown(),
     workflows.shutdown(),
-  ]).then(
-    () => app.quit(),
-  ).catch((error) => {
-    closing = false;
-    dialog.showErrorBox("Terminal history could not be saved", String(error));
+  ]).then((results) => {
+    const failures = results.flatMap((result) =>
+      result.status === "rejected" ? [String(result.reason)] : []
+    );
+    if (failures.length) {
+      closing = false;
+      if (smoke || terminalSmoke) {
+        process.stderr.write(`${failures.join("\n")}\n`);
+        app.exit(1);
+      } else {
+        dialog.showErrorBox("Could not finish shutting down", failures.join("\n"));
+      }
+      return;
+    }
+    shutdownComplete = true;
+    if (smokeExitCode) app.exit(smokeExitCode);
+    else app.quit();
   });
 });
 
